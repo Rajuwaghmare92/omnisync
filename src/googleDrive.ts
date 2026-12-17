@@ -1,0 +1,1802 @@
+import {
+  Platform,
+  requestUrl,
+  type DataAdapter,
+  type RequestUrlParam,
+  type RequestUrlResponse,
+} from "obsidian";
+import {
+  computeEncryptionKeyId,
+  decryptBuffer,
+  E2EE_OVERHEAD_BYTES,
+  encryptBuffer,
+  isEncryptedBuffer,
+  sha256Hex,
+} from "./crypto";
+import type {
+  OmniSyncSettings,
+  SyncFileRecord,
+  SyncIndexData,
+  SyncSummary,
+  VaultFileOperations,
+} from "./types";
+import {
+  buildConflictPath,
+  CANONICAL_CONFIG_DIR,
+  scanLocalVault,
+  shouldSyncFolder,
+  shouldSyncPath,
+  toLocalPath,
+  validatePortablePath,
+} from "./vaultScanner";
+
+const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const DRIVE_API_BASE = "https://www.googleapis.com/drive/v3";
+const DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3";
+const FOLDER_MIME = "application/vnd.google-apps.folder";
+const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+export const DEFAULT_REDIRECT_URI = "http://127.0.0.1";
+
+interface DriveFileItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  modifiedTime?: string;
+  size?: string;
+  parents?: string[];
+  appProperties?: Record<string, string>;
+}
+
+interface RemoteFileEntry {
+  id: string;
+  mtime: number;
+  size: number;
+  duplicateIds: string[];
+}
+
+interface RemoteScanResult {
+  files: Map<string, RemoteFileEntry>;
+  folders: Map<string, string>; // canonical NFC folder path -> remote folder ID
+  caseCollisions: Set<string>; // lowercased canonical paths with simultaneous remote case collisions
+  collisionWarnings: string[];
+}
+
+function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function getHeaderCaseInsensitive(
+  headers: Record<string, string> | undefined,
+  targetLower: string
+): string | undefined {
+  if (!headers) return undefined;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === targetLower) return v;
+  }
+  return undefined;
+}
+
+/**
+ * Builds an atomic binary `multipart/related` body combining JSON metadata + raw binary media
+ * in a single HTTP request, eliminating 2-step 0-byte orphan files on network drops.
+ */
+export function buildMultipartRelatedBody(
+  metadataJson: string,
+  media: ArrayBuffer,
+  boundary: string
+): ArrayBuffer {
+  const enc = new TextEncoder();
+  const preamble = enc.encode(
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadataJson}\r\n--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`
+  );
+  const epilogue = enc.encode(`\r\n--${boundary}--`);
+  const mediaBytes = new Uint8Array(media);
+
+  const combined = new Uint8Array(
+    preamble.byteLength + mediaBytes.byteLength + epilogue.byteLength
+  );
+  combined.set(preamble, 0);
+  combined.set(mediaBytes, preamble.byteLength);
+  combined.set(epilogue, preamble.byteLength + mediaBytes.byteLength);
+  return combined.buffer;
+}
+
+export async function generatePkcePair(): Promise<{
+  codeVerifier: string;
+  codeChallenge: string;
+}> {
+  const rand = crypto.getRandomValues(new Uint8Array(32));
+  const codeVerifier = base64UrlEncode(rand);
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(codeVerifier)
+  );
+  const codeChallenge = base64UrlEncode(new Uint8Array(digest));
+  return { codeVerifier, codeChallenge };
+}
+
+export function buildGoogleAuthUrl(
+  clientId: string,
+  redirectUri = DEFAULT_REDIRECT_URI,
+  codeChallenge?: string
+): string {
+  const params = new URLSearchParams({
+    client_id: clientId.trim(),
+    redirect_uri: redirectUri,
+    response_type: "code",
+    scope: DRIVE_SCOPE,
+    access_type: "offline",
+    prompt: "consent",
+    ...(codeChallenge
+      ? { code_challenge: codeChallenge, code_challenge_method: "S256" }
+      : {}),
+  });
+  return `${GOOGLE_AUTH_URL}?${params.toString()}`;
+}
+
+export function extractAuthCode(input: string): string {
+  const trimmed = input.trim().replace(/^["']+|["']+$/g, "").trim();
+  if (!trimmed) return "";
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const url = new URL(trimmed);
+      const code = url.searchParams.get("code");
+      if (code) return code.trim();
+    } catch {
+      // Fall through
+    }
+  }
+
+  if (trimmed.startsWith("?") || /(?:^|&)code=/.test(trimmed)) {
+    const qs = trimmed.startsWith("?") ? trimmed.slice(1) : trimmed;
+    const params = new URLSearchParams(qs);
+    const code = params.get("code");
+    if (code) return code.trim();
+  }
+
+  if (/%[0-9A-Fa-f]{2}/.test(trimmed)) {
+    try {
+      return decodeURIComponent(trimmed).trim();
+    } catch {
+      return trimmed;
+    }
+  }
+
+  return trimmed;
+}
+
+export async function exchangeGoogleAuthCode(
+  clientId: string,
+  clientSecret: string,
+  rawCodeOrUrl: string,
+  redirectUri = DEFAULT_REDIRECT_URI,
+  codeVerifier?: string
+): Promise<{ accessToken: string; refreshToken: string; expiresAt: number }> {
+  const code = extractAuthCode(rawCodeOrUrl);
+  if (!code) {
+    throw new Error("Authorization code is empty.");
+  }
+
+  const body = new URLSearchParams({
+    code,
+    client_id: clientId.trim(),
+    client_secret: clientSecret.trim(),
+    redirect_uri: redirectUri,
+    grant_type: "authorization_code",
+    ...(codeVerifier ? { code_verifier: codeVerifier } : {}),
+  }).toString();
+
+  const res = await requestUrl({
+    url: GOOGLE_TOKEN_URL,
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body,
+    throw: false,
+  });
+
+  if (res.status !== 200) {
+    throw new Error(`Google OAuth exchange failed (${res.status}): ${res.text}`);
+  }
+
+  const data = res.json;
+  return {
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token ?? "",
+    expiresAt: Date.now() + (Number(data.expires_in ?? 3600) - 60) * 1000,
+  };
+}
+
+let activeLoopbackCancel: (() => void) | null = null;
+
+export function cancelActiveDesktopLoopbackOAuth(): void {
+  if (activeLoopbackCancel) {
+    activeLoopbackCancel();
+    activeLoopbackCancel = null;
+  }
+}
+
+/**
+ * Starts a temporary 2-minute loopback HTTP server on Desktop (`127.0.0.1:<ephemeral-port>`),
+ * automatically closing any previous pending loopback listener if clicked twice.
+ */
+export async function runDesktopLoopbackOAuth(
+  clientId: string,
+  clientSecret: string
+): Promise<{ accessToken: string; refreshToken: string; expiresAt: number }> {
+  if (!Platform.isDesktopApp) {
+    throw new Error("Loopback OAuth server is only supported on Desktop.");
+  }
+  cancelActiveDesktopLoopbackOAuth();
+
+  const { codeVerifier, codeChallenge } = await generatePkcePair();
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const http = require("http") as typeof import("http");
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const sockets = new Set<import("net").Socket>();
+
+    const cleanupServer = () => {
+      clearTimeout(timer);
+      for (const s of sockets) {
+        try {
+          s.destroy();
+        } catch {
+          // Ignore socket destroy errors
+        }
+      }
+      sockets.clear();
+      try {
+        server.close();
+      } catch {
+        // Ignore close errors
+      }
+      if (activeLoopbackCancel === cancelSelf) {
+        activeLoopbackCancel = null;
+      }
+    };
+
+    const cancelSelf = () => {
+      if (!settled) {
+        settled = true;
+        cleanupServer();
+        reject(new Error("Previous sign-in attempt was replaced by a new sign-in request."));
+      }
+    };
+    activeLoopbackCancel = cancelSelf;
+
+    const server = http.createServer(async (req, res) => {
+      try {
+        const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+        const errParam = reqUrl.searchParams.get("error");
+        const code = reqUrl.searchParams.get("code");
+
+        if (errParam) {
+          res.writeHead(400, {
+            "Content-Type": "text/html; charset=utf-8",
+            Connection: "close",
+          });
+          res.end("<h3>Google authorization was cancelled or denied. You may close this tab.</h3>");
+          if (!settled) {
+            settled = true;
+            cleanupServer();
+            reject(new Error(`Google OAuth denied: ${errParam}`));
+          }
+          return;
+        }
+
+        if (!code) {
+          res.writeHead(200, { "Content-Type": "text/plain", Connection: "close" });
+          res.end("Waiting for Google OAuth callback...");
+          return;
+        }
+
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          Connection: "close",
+        });
+        res.end(
+          "<h3>Connected to Google Drive! You can close this browser tab and return to Obsidian.</h3>"
+        );
+
+        if (!settled) {
+          settled = true;
+          const addr = server.address();
+          const port = typeof addr === "object" && addr ? addr.port : 80;
+          const redirectUri = `http://127.0.0.1:${port}`;
+          cleanupServer();
+          const tokens = await exchangeGoogleAuthCode(
+            clientId,
+            clientSecret,
+            code,
+            redirectUri,
+            codeVerifier
+          );
+          resolve(tokens);
+        }
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          cleanupServer();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    });
+
+    server.on("connection", (socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+    });
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        cleanupServer();
+        reject(new Error("Google sign-in timed out after 2 minutes."));
+      }
+    }, 120_000);
+
+    server.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        cleanupServer();
+        reject(err);
+      }
+    });
+
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      if (!addr || typeof addr !== "object") {
+        settled = true;
+        cleanupServer();
+        reject(new Error("Could not bind local loopback OAuth port."));
+        return;
+      }
+      const redirectUri = `http://127.0.0.1:${addr.port}`;
+      const authUrl = buildGoogleAuthUrl(clientId, redirectUri, codeChallenge);
+      window.open(authUrl, "_blank");
+    });
+  });
+}
+
+export function normalizeRemoteRootSegments(remoteRootFolderName: string): string[] {
+  const segments = (remoteRootFolderName ?? "")
+    .split("/")
+    .map((s) => s.trim().normalize("NFC"))
+    .filter(Boolean);
+  return segments.length > 0 ? segments : ["OmniSync-Obsidian"];
+}
+
+export function buildSyncScopeKey(settings: OmniSyncSettings, vaultName: string): string {
+  const rootPath = normalizeRemoteRootSegments(settings.remoteRootFolderName).join("/");
+  return `${settings.googleClientId.trim()}|${rootPath}|${vaultName.normalize("NFC")}`;
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let idx = 0;
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (idx < items.length) {
+      const current = items[idx++];
+      await worker(current);
+    }
+  });
+  await Promise.all(runners);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+export class GoogleDriveSyncClient {
+  private folderPromiseCache = new Map<string, Promise<string>>();
+  private refreshPromise: Promise<string> | null = null;
+
+  constructor(
+    private settings: OmniSyncSettings,
+    private vaultName: string,
+    private syncIndexData: SyncIndexData,
+    private saveSettings: () => Promise<void>,
+    private saveSyncIndex: (data: SyncIndexData) => Promise<void>,
+    private ownPluginFolder = "omnisync",
+    private vaultOps?: VaultFileOperations
+  ) {}
+
+  private validateE2eeSettings(): void {
+    if (this.settings.encryptionEnabled && !this.settings.encryptionPassword.trim()) {
+      throw new Error(
+        "E2EE is enabled, but the encryption password is empty. Enter an encryption password or disable E2EE before syncing."
+      );
+    }
+  }
+
+  private async ensureAccessToken(forceRefresh = false): Promise<string> {
+    if (
+      !forceRefresh &&
+      this.settings.googleAccessToken &&
+      Date.now() < this.settings.googleTokenExpiresAt
+    ) {
+      return this.settings.googleAccessToken;
+    }
+
+    if (this.refreshPromise) {
+      return this.refreshPromise;
+    }
+
+    this.refreshPromise = (async () => {
+      try {
+        if (!this.settings.googleRefreshToken) {
+          throw new Error(
+            "Google Drive is not connected. Please authorize in settings."
+          );
+        }
+
+        const body = new URLSearchParams({
+          client_id: this.settings.googleClientId.trim(),
+          client_secret: this.settings.googleClientSecret.trim(),
+          refresh_token: this.settings.googleRefreshToken.trim(),
+          grant_type: "refresh_token",
+        }).toString();
+
+        let res: RequestUrlResponse | undefined;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          res = await requestUrl({
+            url: GOOGLE_TOKEN_URL,
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body,
+            throw: false,
+          });
+          if (res.status < 500 || attempt === 2) break;
+          await sleep(400 * Math.pow(2, attempt));
+        }
+
+        if (!res || res.status !== 200) {
+          const text = res?.text ?? "";
+          if (text.includes("invalid_grant")) {
+            throw new Error(
+              "Google refresh token expired or was revoked (invalid_grant). Please reconnect in settings. Tip: set your Google Cloud OAuth consent screen to 'In production' so tokens do not expire after 7 days."
+            );
+          }
+          throw new Error(`Failed to refresh Google token (${res?.status ?? 0}): ${text}`);
+        }
+
+        const data = res.json;
+        if (!data || typeof data.access_token !== "string") {
+          throw new Error(
+            "Invalid OAuth token response (check Wi-Fi / captive portal connection)."
+          );
+        }
+
+        this.settings.googleAccessToken = data.access_token;
+        if (data.refresh_token) {
+          this.settings.googleRefreshToken = data.refresh_token;
+        }
+        this.settings.googleTokenExpiresAt =
+          Date.now() + (Number(data.expires_in ?? 3600) - 60) * 1000;
+        await this.saveSettings();
+        return this.settings.googleAccessToken;
+      } finally {
+        this.refreshPromise = null;
+      }
+    })();
+
+    return this.refreshPromise;
+  }
+
+  private async requestWithRetry(
+    buildParam: (token: string) => RequestUrlParam,
+    maxAttempts = 3
+  ): Promise<RequestUrlResponse> {
+    let refreshedOn401 = false;
+    let lastErr: unknown;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const token = await this.ensureAccessToken(false);
+        const res = await requestUrl({ ...buildParam(token), throw: false });
+
+        if (res.status === 401 && !refreshedOn401) {
+          refreshedOn401 = true;
+          this.settings.googleAccessToken = "";
+          await this.ensureAccessToken(true);
+          attempt--;
+          continue;
+        }
+
+        if (
+          (res.status === 429 || (res.status >= 500 && res.status <= 504)) &&
+          attempt + 1 < maxAttempts
+        ) {
+          const retryHeader = Number(
+            getHeaderCaseInsensitive(res.headers, "retry-after") ?? 0
+          );
+          const delayMs =
+            retryHeader > 0 && retryHeader <= 15
+              ? retryHeader * 1000
+              : 400 * Math.pow(2, attempt) + Math.floor(Math.random() * 200);
+          await sleep(delayMs);
+          continue;
+        }
+
+        return res;
+      } catch (err) {
+        lastErr = err;
+        if (attempt + 1 < maxAttempts) {
+          await sleep(400 * Math.pow(2, attempt));
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw lastErr instanceof Error ? lastErr : new Error("Network request failed");
+  }
+
+  private parseValidatedJson<T>(res: RequestUrlResponse, context: string): T {
+    if (!res.text || !res.text.trim()) {
+      throw new Error(
+        `Empty response from Google Drive API during ${context} (check Wi-Fi / captive portal login).`
+      );
+    }
+    try {
+      const parsed = res.json ?? JSON.parse(res.text);
+      if (!parsed || typeof parsed !== "object") {
+        throw new Error("Response JSON is not an object");
+      }
+      return parsed as T;
+    } catch {
+      throw new Error(
+        `Non-JSON response from Google Drive API during ${context} (check Wi-Fi / captive portal login).`
+      );
+    }
+  }
+
+  private async apiJson<T>(
+    url: string,
+    method: "GET" | "POST" | "PATCH" | "DELETE" = "GET",
+    body?: string,
+    contentType = "application/json"
+  ): Promise<T> {
+    const res = await this.requestWithRetry((token) => ({
+      url,
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(body ? { "Content-Type": contentType } : {}),
+      },
+      body,
+    }));
+
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Google Drive API error (${res.status}): ${res.text}`);
+    }
+    if (res.status === 204 || method === "DELETE") {
+      return undefined as T;
+    }
+    return this.parseValidatedJson<T>(res, `${method} ${url}`);
+  }
+
+  private escapeQuery(val: string): string {
+    return val.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  }
+
+  private findOrCreateFolder(name: string, parentId = "root"): Promise<string> {
+    const normName = name.normalize("NFC");
+    const cacheKey = `${parentId}/${normName}`;
+    const existingPromise = this.folderPromiseCache.get(cacheKey);
+    if (existingPromise) return existingPromise;
+
+    const promise = (async () => {
+      const q = `name = '${this.escapeQuery(normName)}' and mimeType = '${FOLDER_MIME}' and trashed = false and '${this.escapeQuery(parentId)}' in parents`;
+      const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&orderBy=createdTime&fields=files(id,name)&pageSize=1`;
+      const list = await this.apiJson<{ files?: DriveFileItem[] }>(url);
+
+      if (Array.isArray(list.files) && list.files.length > 0) {
+        return list.files[0].id;
+      }
+
+      const created = await this.apiJson<DriveFileItem>(
+        `${DRIVE_API_BASE}/files?fields=id`,
+        "POST",
+        JSON.stringify({
+          name: normName,
+          mimeType: FOLDER_MIME,
+          parents: [parentId],
+        })
+      );
+      if (!created.id) {
+        throw new Error(`Failed to obtain folder ID for "${normName}".`);
+      }
+      return created.id;
+    })();
+
+    const guarded = promise.catch((err) => {
+      this.folderPromiseCache.delete(cacheKey);
+      throw err;
+    });
+    this.folderPromiseCache.set(cacheKey, guarded);
+    return guarded;
+  }
+
+  private async getVaultRootFolderId(): Promise<string> {
+    const rootSegments = normalizeRemoteRootSegments(this.settings.remoteRootFolderName);
+    let currentParent = "root";
+    for (const seg of rootSegments) {
+      currentParent = await this.findOrCreateFolder(seg, currentParent);
+    }
+    return this.findOrCreateFolder(this.vaultName.normalize("NFC"), currentParent);
+  }
+
+  private async ensureParentFolders(
+    vaultRootId: string,
+    canonicalRelPath: string
+  ): Promise<{ parentId: string; fileName: string }> {
+    const parts = canonicalRelPath.split("/").filter(Boolean);
+    const fileName = parts.pop()!;
+    let currentParent = vaultRootId;
+    for (const dir of parts) {
+      currentParent = await this.findOrCreateFolder(dir, currentParent);
+    }
+    return { parentId: currentParent, fileName };
+  }
+
+  private async listAllRemoteItems(vaultRootId: string): Promise<RemoteScanResult> {
+    const files = new Map<string, RemoteFileEntry>();
+    const folders = new Map<string, string>();
+    const seenLower = new Map<string, string>();
+    const caseCollisions = new Set<string>();
+    const collisionWarnings: string[] = [];
+
+    const listSingleFolder = async (folderId: string): Promise<DriveFileItem[]> => {
+      const all: DriveFileItem[] = [];
+      let pageToken: string | undefined;
+      do {
+        const q = `'${this.escapeQuery(folderId)}' in parents and trashed = false`;
+        const params = new URLSearchParams({
+          q,
+          fields: "nextPageToken,files(id,name,mimeType,modifiedTime,size)",
+          pageSize: "1000",
+          ...(pageToken ? { pageToken } : {}),
+        });
+        const res = await this.apiJson<{
+          nextPageToken?: string;
+          files?: DriveFileItem[];
+        }>(`${DRIVE_API_BASE}/files?${params.toString()}`);
+        if (Array.isArray(res.files)) all.push(...res.files);
+        pageToken = res.nextPageToken;
+      } while (pageToken);
+      return all;
+    };
+
+    let queue: Array<{ id: string; prefix: string }> = [{ id: vaultRootId, prefix: "" }];
+    while (queue.length > 0) {
+      const nextQueue: Array<{ id: string; prefix: string }> = [];
+      await runWithConcurrency(queue, 4, async (entry) => {
+        const children = await listSingleFolder(entry.id);
+        for (const item of children) {
+          const normName = item.name.normalize("NFC");
+          const itemPath = entry.prefix ? `${entry.prefix}/${normName}` : normName;
+
+          if (item.mimeType === FOLDER_MIME) {
+            this.folderPromiseCache.set(`${entry.id}/${normName}`, Promise.resolve(item.id));
+            if (!itemPath.startsWith(".")) {
+              folders.set(itemPath, item.id);
+            }
+            nextQueue.push({ id: item.id, prefix: itemPath });
+          } else {
+            const lower = itemPath.toLowerCase();
+            const existingCasePath = seenLower.get(lower);
+            if (existingCasePath && existingCasePath !== itemPath) {
+              caseCollisions.add(lower);
+              collisionWarnings.push(
+                `Remote case collision between "${existingCasePath}" and "${itemPath}". Skipping both to prevent data loss on case-insensitive OSes.`
+              );
+              files.delete(existingCasePath);
+              continue;
+            }
+            if (caseCollisions.has(lower)) {
+              continue;
+            }
+            seenLower.set(lower, itemPath);
+
+            const mtime = item.modifiedTime ? Date.parse(item.modifiedTime) : 0;
+            const existing = files.get(itemPath);
+            if (!existing) {
+              files.set(itemPath, {
+                id: item.id,
+                mtime,
+                size: Number(item.size ?? 0),
+                duplicateIds: [],
+              });
+            } else if (mtime >= existing.mtime) {
+              // Track shadowed duplicate sibling ID so concurrent creations are reconciled without silent loss
+              files.set(itemPath, {
+                id: item.id,
+                mtime,
+                size: Number(item.size ?? 0),
+                duplicateIds: [...existing.duplicateIds, existing.id],
+              });
+            } else {
+              existing.duplicateIds.push(item.id);
+            }
+          }
+        }
+      });
+      queue = nextQueue;
+    }
+
+    return { files, folders, caseCollisions, collisionWarnings };
+  }
+
+  private async renameRemoteFileMetadata(
+    fileId: string,
+    newFileName: string,
+    newCanonicalPath: string
+  ): Promise<number> {
+    const updated = await this.apiJson<DriveFileItem>(
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?fields=id,modifiedTime`,
+      "PATCH",
+      JSON.stringify({
+        name: newFileName,
+        appProperties: { omniPath: newCanonicalPath },
+      })
+    );
+    return updated.modifiedTime ? Date.parse(updated.modifiedTime) : Date.now();
+  }
+
+  private async uploadFile(
+    vaultRootId: string,
+    canonicalPath: string,
+    content: ArrayBuffer,
+    existingFileId?: string,
+    renameToFileName?: string
+  ): Promise<{ id: string; mtime: number }> {
+    this.validateE2eeSettings();
+
+    let payload = content;
+    if (this.settings.encryptionEnabled) {
+      payload = await encryptBuffer(content, this.settings.encryptionPassword);
+    }
+
+    if (existingFileId) {
+      if (renameToFileName) {
+        const metaJson = JSON.stringify({
+          name: renameToFileName,
+          appProperties: { omniPath: canonicalPath },
+        });
+        const boundary = `omnisync_mp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        const mpBody = buildMultipartRelatedBody(metaJson, payload, boundary);
+        const mpRes = await this.requestWithRetry((token) => ({
+          url: `${DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(existingFileId)}?uploadType=multipart&fields=id,modifiedTime`,
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": `multipart/related; boundary=${boundary}`,
+          },
+          body: mpBody,
+        }));
+        if (mpRes.status === 404) {
+          return this.uploadFile(vaultRootId, canonicalPath, content, undefined);
+        }
+        if (mpRes.status < 200 || mpRes.status >= 300) {
+          throw new Error(
+            `Multipart update failed for ${canonicalPath} (${mpRes.status}): ${mpRes.text}`
+          );
+        }
+        const mpData = this.parseValidatedJson<DriveFileItem>(mpRes, `PATCH ${canonicalPath}`);
+        return {
+          id: mpData.id,
+          mtime: mpData.modifiedTime ? Date.parse(mpData.modifiedTime) : Date.now(),
+        };
+      }
+
+      const res = await this.requestWithRetry((token) => ({
+        url: `${DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(existingFileId)}?uploadType=media&fields=id,modifiedTime`,
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/octet-stream",
+        },
+        body: payload,
+      }));
+
+      if (res.status === 404) {
+        return this.uploadFile(vaultRootId, canonicalPath, content, undefined);
+      }
+
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(`Upload update failed for ${canonicalPath} (${res.status}): ${res.text}`);
+      }
+      const data = this.parseValidatedJson<DriveFileItem>(res, `PATCH ${canonicalPath}`);
+      return {
+        id: data.id,
+        mtime: data.modifiedTime ? Date.parse(data.modifiedTime) : Date.now(),
+      };
+    }
+
+    // Single-request atomic multipart/related upload so 0-byte ghost files can never exist on Wi-Fi drop!
+    const { parentId, fileName } = await this.ensureParentFolders(vaultRootId, canonicalPath);
+    const metadataJson = JSON.stringify({
+      name: fileName,
+      parents: [parentId],
+      appProperties: { omniPath: canonicalPath },
+    });
+    const boundary = `omnisync_mp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const multipartBody = buildMultipartRelatedBody(metadataJson, payload, boundary);
+
+    const res = await this.requestWithRetry((token) => ({
+      url: `${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,modifiedTime`,
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": `multipart/related; boundary=${boundary}`,
+      },
+      body: multipartBody,
+    }));
+
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Multipart create failed for ${canonicalPath} (${res.status}): ${res.text}`);
+    }
+    const created = this.parseValidatedJson<DriveFileItem>(res, `POST ${canonicalPath}`);
+    return {
+      id: created.id,
+      mtime: created.modifiedTime ? Date.parse(created.modifiedTime) : Date.now(),
+    };
+  }
+
+  private async downloadFile(fileId: string): Promise<ArrayBuffer> {
+    const res = await this.requestWithRetry((token) => ({
+      url: `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`,
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    }));
+
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Download failed (${res.status}): ${res.text}`);
+    }
+
+    const raw = res.arrayBuffer;
+    const encrypted = isEncryptedBuffer(raw);
+
+    if (encrypted) {
+      if (!this.settings.encryptionEnabled || !this.settings.encryptionPassword.trim()) {
+        throw new Error(
+          "Remote file is E2EE-encrypted, but E2EE is disabled or password is empty locally. Refusing to overwrite local file."
+        );
+      }
+      return decryptBuffer(raw, this.settings.encryptionPassword);
+    }
+
+    if (this.settings.encryptionEnabled) {
+      throw new Error(
+        "Remote file is NOT E2EE-encrypted, while E2EE is enabled locally. Refusing unencrypted downgrade overwrite."
+      );
+    }
+
+    return raw;
+  }
+
+  /**
+   * Moves a remote file or folder into Google Drive's 30-day Trash bin (`trashed: true`)
+   * instead of permanently destroying it via HTTP DELETE.
+   */
+  private async trashRemoteItem(fileId: string): Promise<void> {
+    const res = await this.requestWithRetry((token) => ({
+      url: `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?fields=id`,
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ trashed: true }),
+    }));
+    if (res.status === 404) return;
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Google Drive trash error (${res.status}): ${res.text}`);
+    }
+  }
+
+  private async writeLocalFile(
+    adapter: DataAdapter,
+    localRelPath: string,
+    buf: ArrayBuffer
+  ): Promise<void> {
+    if (this.vaultOps?.writeFile) {
+      await this.vaultOps.writeFile(localRelPath, buf);
+    } else {
+      await adapter.writeBinary(localRelPath, buf);
+    }
+  }
+
+  private async safeTrashLocal(adapter: DataAdapter, localRelPath: string): Promise<void> {
+    if (this.vaultOps?.trashFile) {
+      await this.vaultOps.trashFile(localRelPath);
+    } else if (typeof adapter.trashLocal === "function") {
+      await adapter.trashLocal(localRelPath);
+    } else {
+      await adapter.remove(localRelPath);
+    }
+  }
+
+  private async ensureLocalParentDirs(
+    adapter: DataAdapter,
+    localRelPath: string,
+    allocateConflictFn?: (canonicalOrLocal: string) => Promise<string>
+  ): Promise<void> {
+    const parts = localRelPath.split("/").filter(Boolean);
+    parts.pop();
+    let current = "";
+    for (const part of parts) {
+      current = current ? `${current}/${part}` : part;
+      const stat = await adapter.stat(current);
+      if (stat && stat.type === "file") {
+        const backupPath = allocateConflictFn
+          ? await allocateConflictFn(current)
+          : buildConflictPath(current);
+        const existingBuf = await adapter.readBinary(current);
+        await adapter.remove(current);
+        await this.writeLocalFile(adapter, backupPath, existingBuf);
+        await adapter.mkdir(current);
+      } else if (!stat && !(await adapter.exists(current))) {
+        await adapter.mkdir(current);
+      }
+    }
+  }
+
+  async testConnection(): Promise<boolean> {
+    await this.getVaultRootFolderId();
+    return true;
+  }
+
+  private sortPathsForSafeSync(paths: string[]): string[] {
+    const priority = (p: string): number => {
+      if (p.startsWith(`${CANONICAL_CONFIG_DIR}/plugins/`) && p.endsWith("/manifest.json")) {
+        return 0;
+      }
+      if (p.startsWith(`${CANONICAL_CONFIG_DIR}/plugins/`)) return 1;
+      if (p.startsWith(`${CANONICAL_CONFIG_DIR}/themes/`)) return 2;
+      if (p.startsWith(`${CANONICAL_CONFIG_DIR}/snippets/`)) return 3;
+      if (p.startsWith(`${CANONICAL_CONFIG_DIR}/`)) return 4;
+      return 5;
+    };
+    return paths.sort((a, b) => priority(a) - priority(b) || a.localeCompare(b));
+  }
+
+  async syncVault(
+    adapter: DataAdapter,
+    configDir: string
+  ): Promise<SyncSummary> {
+    this.validateE2eeSettings();
+    const currentEncKeyId = await computeEncryptionKeyId(
+      this.settings.encryptionEnabled,
+      this.settings.encryptionPassword
+    );
+
+    const summary: SyncSummary = {
+      uploaded: 0,
+      downloaded: 0,
+      deletedLocal: 0,
+      deletedRemote: 0,
+      conflicts: 0,
+      skippedLargeFiles: 0,
+      configUpdated: false,
+      errors: [],
+    };
+
+    const currentScopeKey = buildSyncScopeKey(this.settings, this.vaultName);
+    const scopeMatches =
+      !this.syncIndexData.scopeKey || this.syncIndexData.scopeKey === currentScopeKey;
+    const rawPrevIndex: Record<string, SyncFileRecord> = scopeMatches
+      ? { ...this.syncIndexData.files }
+      : {};
+    const prevFolders: Record<string, string> = scopeMatches
+      ? { ...this.syncIndexData.folders }
+      : {};
+
+    // Prune any previously tracked paths whose category toggle (e.g., syncPlugins) is now disabled (R2-BUG-07)
+    const prevIndex: Record<string, SyncFileRecord> = {};
+    for (const [k, rec] of Object.entries(rawPrevIndex)) {
+      if (shouldSyncPath(k, configDir, this.settings, this.ownPluginFolder)) {
+        prevIndex[k] = rec;
+      }
+    }
+
+    const isFreshBootstrap = Object.keys(prevIndex).length === 0;
+    const nextIndex: Record<string, SyncFileRecord> = { ...prevIndex };
+    const nextFolders: Record<string, string> = { ...prevFolders };
+
+    const vaultRootId = await this.getVaultRootFolderId();
+    const [localScan, remoteScan] = await Promise.all([
+      scanLocalVault(adapter, configDir, this.settings, this.ownPluginFolder),
+      this.listAllRemoteItems(vaultRootId),
+    ]);
+
+    summary.errors.push(...localScan.collisions, ...remoteScan.collisionWarnings);
+
+    const localFiles = localScan.files;
+    const remoteFiles = remoteScan.files;
+
+    // Only genuine simultaneous 2-file remote case collisions are blocked (local collisions were already filtered in scanLocalVault)
+    const blockedLower = new Set<string>(remoteScan.caseCollisions);
+
+    const allocatedConflicts = new Set<string>();
+    const allocateUniqueConflictCanonical = async (baseCanonical: string): Promise<string> => {
+      const now = Date.now();
+      for (let counter = 0; counter < 1000; counter++) {
+        const candidate = buildConflictPath(baseCanonical, now, counter);
+        const localCandidate = toLocalPath(candidate, configDir);
+        if (
+          !allocatedConflicts.has(candidate.toLowerCase()) &&
+          !remoteFiles.has(candidate) &&
+          !nextIndex[candidate] &&
+          !(await adapter.exists(localCandidate))
+        ) {
+          allocatedConflicts.add(candidate.toLowerCase());
+          return candidate;
+        }
+      }
+      return buildConflictPath(baseCanonical, now, Math.floor(Math.random() * 100_000));
+    };
+
+    const readVerifiedLocal = async (
+      localPath: string
+    ): Promise<{ buf: ArrayBuffer; mtime: number; size: number; sha256: string }> => {
+      const statBefore = await adapter.stat(localPath);
+      const buf = await adapter.readBinary(localPath);
+      const sha256 = await sha256Hex(buf);
+      return {
+        buf,
+        mtime: statBefore?.mtime ?? Date.now(),
+        size: buf.byteLength,
+        sha256,
+      };
+    };
+
+    const writeLocalAndRecord = async (
+      canonicalPath: string,
+      remoteId: string,
+      remoteMtime: number,
+      buf: ArrayBuffer,
+      precomputedSha?: string
+    ): Promise<void> => {
+      const targetLocalPath = toLocalPath(canonicalPath, configDir);
+      await this.ensureLocalParentDirs(adapter, targetLocalPath, async (p) =>
+        toLocalPath(await allocateUniqueConflictCanonical(p), configDir)
+      );
+      await this.writeLocalFile(adapter, targetLocalPath, buf);
+      const stat = await adapter.stat(targetLocalPath);
+      const sha256 = precomputedSha ?? (await sha256Hex(buf));
+      nextIndex[canonicalPath] = {
+        path: canonicalPath,
+        remoteId,
+        localMtime: stat?.mtime ?? Date.now(),
+        remoteMtime,
+        size: buf.byteLength,
+        sha256,
+        encKeyId: currentEncKeyId,
+      };
+      if (canonicalPath.startsWith(`${CANONICAL_CONFIG_DIR}/`)) {
+        summary.configUpdated = true;
+      }
+    };
+
+    const saveConflictAndMaybeUpload = async (
+      baseCanonical: string,
+      conflictContent: ArrayBuffer,
+      conflictSha: string
+    ): Promise<void> => {
+      const conflictCanonical = await allocateUniqueConflictCanonical(baseCanonical);
+      const conflictLocal = toLocalPath(conflictCanonical, configDir);
+      await this.ensureLocalParentDirs(adapter, conflictLocal);
+      await this.writeLocalFile(adapter, conflictLocal, conflictContent);
+
+      if (shouldSyncPath(conflictCanonical, configDir, this.settings, this.ownPluginFolder)) {
+        const conflictStat = await adapter.stat(conflictLocal);
+        const conflictUp = await this.uploadFile(vaultRootId, conflictCanonical, conflictContent);
+        nextIndex[conflictCanonical] = {
+          path: conflictCanonical,
+          remoteId: conflictUp.id,
+          localMtime: conflictStat?.mtime ?? Date.now(),
+          remoteMtime: conflictUp.mtime,
+          size: conflictContent.byteLength,
+          sha256: conflictSha,
+          encKeyId: currentEncKeyId,
+        };
+      }
+    };
+
+    const reconcileRemoteDuplicates = async (
+      canonicalPath: string,
+      duplicateIds: string[],
+      knownShas: Set<string>
+    ): Promise<void> => {
+      for (const dupId of duplicateIds) {
+        try {
+          const dupBuf = await this.downloadFile(dupId);
+          const dupSha = await sha256Hex(dupBuf);
+          if (!knownShas.has(dupSha)) {
+            knownShas.add(dupSha);
+            summary.conflicts++;
+            await saveConflictAndMaybeUpload(canonicalPath, dupBuf, dupSha);
+          }
+          await this.trashRemoteItem(dupId);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          summary.errors.push(`${canonicalPath} (duplicate ${dupId}): ${msg}`);
+        }
+      }
+    };
+
+    let opsSinceCheckpoint = 0;
+    let checkpointChain = Promise.resolve();
+    const maybeCheckpoint = async (force = false): Promise<void> => {
+      if (!force && opsSinceCheckpoint < 10) return;
+      opsSinceCheckpoint = 0;
+      const snapshot: SyncIndexData = {
+        scopeKey: currentScopeKey,
+        files: { ...nextIndex },
+        folders: { ...nextFolders },
+      };
+      checkpointChain = checkpointChain.then(() => this.saveSyncIndex(snapshot));
+      await checkpointChain;
+    };
+
+    const maxLocalBytes = Math.max(1, this.settings.maxFileSizeMB || 50) * 1024 * 1024;
+    const maxRemoteBytes =
+      maxLocalBytes + (this.settings.encryptionEnabled ? E2EE_OVERHEAD_BYTES : 0);
+
+    try {
+      // --- Pre-pass: Handle Case-Only Renames Atomically (`todo.md` <-> `Todo.md`, R2-BUG-01) ---
+      const handledPaths = new Set<string>();
+      const localByLower = new Map<string, string>();
+      for (const k of localFiles.keys()) localByLower.set(k.toLowerCase(), k);
+      const remoteByLower = new Map<string, string>();
+      for (const k of remoteFiles.keys()) remoteByLower.set(k.toLowerCase(), k);
+
+      for (const [oldPath, prev] of Object.entries(prevIndex)) {
+        const lower = oldPath.toLowerCase();
+        if (blockedLower.has(lower)) continue;
+
+        const curLocalKey = localByLower.get(lower);
+        const curRemoteKey = remoteByLower.get(lower);
+
+        // 1) Local case-only rename: `oldPath` -> `curLocalKey` while remote still has `oldPath`
+        if (
+          curLocalKey &&
+          curLocalKey !== oldPath &&
+          !prevIndex[curLocalKey] &&
+          curRemoteKey === oldPath
+        ) {
+          try {
+            const localEntry = localFiles.get(curLocalKey)!;
+            const remoteEntry = remoteFiles.get(oldPath)!;
+            if (localEntry.size > maxLocalBytes || remoteEntry.size > maxRemoteBytes) {
+              summary.skippedLargeFiles++;
+              handledPaths.add(oldPath);
+              handledPaths.add(curLocalKey);
+              continue;
+            }
+            const verifiedLocal = await readVerifiedLocal(localEntry.localPath);
+            const remoteChanged =
+              remoteEntry.id !== prev.remoteId || remoteEntry.mtime !== prev.remoteMtime;
+            const newFileName = curLocalKey.split("/").pop()!;
+
+            if (!remoteChanged) {
+              const contentOrKeyChanged =
+                verifiedLocal.sha256 !== prev.sha256 ||
+                (prev.encKeyId ?? "plain") !== currentEncKeyId;
+              let newRemoteMtime: number;
+              if (contentOrKeyChanged) {
+                const up = await this.uploadFile(
+                  vaultRootId,
+                  curLocalKey,
+                  verifiedLocal.buf,
+                  remoteEntry.id,
+                  newFileName
+                );
+                newRemoteMtime = up.mtime;
+              } else {
+                newRemoteMtime = await this.renameRemoteFileMetadata(
+                  remoteEntry.id,
+                  newFileName,
+                  curLocalKey
+                );
+              }
+              delete nextIndex[oldPath];
+              nextIndex[curLocalKey] = {
+                path: curLocalKey,
+                remoteId: remoteEntry.id,
+                localMtime: verifiedLocal.mtime,
+                remoteMtime: newRemoteMtime,
+                size: verifiedLocal.size,
+                sha256: verifiedLocal.sha256,
+                encKeyId: currentEncKeyId,
+              };
+              summary.uploaded++;
+            } else {
+              const remoteBuf = await this.downloadFile(remoteEntry.id);
+              const remoteSha = await sha256Hex(remoteBuf);
+              if (remoteSha !== verifiedLocal.sha256) {
+                summary.conflicts++;
+                await saveConflictAndMaybeUpload(curLocalKey, remoteBuf, remoteSha);
+              }
+              const up = await this.uploadFile(
+                vaultRootId,
+                curLocalKey,
+                verifiedLocal.buf,
+                remoteEntry.id,
+                newFileName
+              );
+              delete nextIndex[oldPath];
+              nextIndex[curLocalKey] = {
+                path: curLocalKey,
+                remoteId: up.id,
+                localMtime: verifiedLocal.mtime,
+                remoteMtime: up.mtime,
+                size: verifiedLocal.size,
+                sha256: verifiedLocal.sha256,
+                encKeyId: currentEncKeyId,
+              };
+              summary.uploaded++;
+            }
+            handledPaths.add(oldPath);
+            handledPaths.add(curLocalKey);
+            opsSinceCheckpoint++;
+            await maybeCheckpoint();
+          } catch (err) {
+            summary.errors.push(
+              `${curLocalKey}: ${err instanceof Error ? err.message : String(err)}`
+            );
+            handledPaths.add(oldPath);
+            handledPaths.add(curLocalKey);
+          }
+          continue;
+        }
+
+        // 2) Remote case-only rename: `oldPath` -> `curRemoteKey` while local still has `oldPath`
+        if (
+          curRemoteKey &&
+          curRemoteKey !== oldPath &&
+          !prevIndex[curRemoteKey] &&
+          curLocalKey === oldPath
+        ) {
+          try {
+            const localEntry = localFiles.get(oldPath)!;
+            const remoteEntry = remoteFiles.get(curRemoteKey)!;
+            if (localEntry.size > maxLocalBytes || remoteEntry.size > maxRemoteBytes) {
+              summary.skippedLargeFiles++;
+              handledPaths.add(oldPath);
+              handledPaths.add(curRemoteKey);
+              continue;
+            }
+            const verifiedLocal = await readVerifiedLocal(localEntry.localPath);
+            const remoteBuf = await this.downloadFile(remoteEntry.id);
+            const remoteSha = await sha256Hex(remoteBuf);
+
+            if (
+              verifiedLocal.sha256 !== prev.sha256 &&
+              verifiedLocal.sha256 !== remoteSha
+            ) {
+              summary.conflicts++;
+              await saveConflictAndMaybeUpload(
+                curRemoteKey,
+                verifiedLocal.buf,
+                verifiedLocal.sha256
+              );
+            }
+
+            // Remove old casing BEFORE writing new casing so case-insensitive OSes update cleanly
+            await adapter.remove(localEntry.localPath);
+            delete nextIndex[oldPath];
+            await writeLocalAndRecord(
+              curRemoteKey,
+              remoteEntry.id,
+              remoteEntry.mtime,
+              remoteBuf,
+              remoteSha
+            );
+            summary.downloaded++;
+            handledPaths.add(oldPath);
+            handledPaths.add(curRemoteKey);
+            opsSinceCheckpoint++;
+            await maybeCheckpoint();
+          } catch (err) {
+            summary.errors.push(
+              `${curRemoteKey}: ${err instanceof Error ? err.message : String(err)}`
+            );
+            handledPaths.add(oldPath);
+            handledPaths.add(curRemoteKey);
+          }
+        }
+      }
+
+      const rawAllPaths = new Set<string>([
+        ...localFiles.keys(),
+        ...remoteFiles.keys(),
+        ...Object.keys(prevIndex),
+      ]);
+      const orderedPaths = this.sortPathsForSafeSync(
+        [...rawAllPaths].filter((p) => !handledPaths.has(p))
+      );
+
+      // Exact SHA-256 pre-verification for planned deletions & configurable limit (R2-BUG-08)
+      const verifiedLocalDeletes = new Map<
+        string,
+        { unchanged: boolean; verified: { buf: ArrayBuffer; mtime: number; size: number; sha256: string } }
+      >();
+      let plannedLocalDeletes = 0;
+      let plannedRemoteDeletes = 0;
+
+      for (const canonicalPath of orderedPaths) {
+        if (!shouldSyncPath(canonicalPath, configDir, this.settings, this.ownPluginFolder)) {
+          continue;
+        }
+        if (blockedLower.has(canonicalPath.toLowerCase())) continue;
+        const local = localFiles.get(canonicalPath);
+        const remote = remoteFiles.get(canonicalPath);
+        const prev = prevIndex[canonicalPath];
+
+        if (local && !remote && prev && local.size <= maxLocalBytes) {
+          const verified = await readVerifiedLocal(local.localPath);
+          const unchanged = prev.sha256
+            ? verified.sha256 === prev.sha256
+            : local.size === prev.size && Math.abs(local.mtime - prev.localMtime) < 1000;
+          verifiedLocalDeletes.set(canonicalPath, { unchanged, verified });
+          if (unchanged) plannedLocalDeletes++;
+        } else if (
+          !local &&
+          remote &&
+          prev &&
+          remote.size <= maxRemoteBytes &&
+          remote.id === prev.remoteId &&
+          remote.mtime === prev.remoteMtime
+        ) {
+          plannedRemoteDeletes++;
+        }
+      }
+
+      const maxDel = Math.max(0, Math.round(this.settings.maxDeletionsPerSync ?? 50));
+      const allowLocalDeletes = maxDel === 0 || plannedLocalDeletes <= maxDel;
+      const allowRemoteDeletes = maxDel === 0 || plannedRemoteDeletes <= maxDel;
+      if (!allowLocalDeletes) {
+        summary.errors.push(
+          `Safety guard: blocked ${plannedLocalDeletes} local deletions in a single sync (limit ${maxDel}; raise "Maximum deletions per sync" in settings if intentional).`
+        );
+      }
+      if (!allowRemoteDeletes) {
+        summary.errors.push(
+          `Safety guard: blocked ${plannedRemoteDeletes} remote deletions in a single sync (limit ${maxDel}; raise "Maximum deletions per sync" in settings if intentional).`
+        );
+      }
+
+      // Group paths by lowercase key so case-variants never execute concurrently on case-insensitive disks
+      const lowerBuckets = new Map<string, string[]>();
+      for (const p of orderedPaths) {
+        const l = p.toLowerCase();
+        const bucket = lowerBuckets.get(l);
+        if (bucket) bucket.push(p);
+        else lowerBuckets.set(l, [p]);
+      }
+
+      await runWithConcurrency([...lowerBuckets.values()], 3, async (bucket) => {
+        for (const canonicalPath of bucket) {
+          if (!shouldSyncPath(canonicalPath, configDir, this.settings, this.ownPluginFolder)) {
+            continue;
+          }
+          if (blockedLower.has(canonicalPath.toLowerCase())) {
+            continue;
+          }
+
+          const portabilityErr = validatePortablePath(canonicalPath);
+          if (portabilityErr) {
+            summary.errors.push(`Skipped non-portable path "${canonicalPath}": ${portabilityErr}`);
+            continue;
+          }
+
+          const local = localFiles.get(canonicalPath);
+          const remote = remoteFiles.get(canonicalPath);
+          const prev = prevIndex[canonicalPath];
+          const targetLocalPath = local?.localPath ?? toLocalPath(canonicalPath, configDir);
+
+          try {
+            if ((local && local.size > maxLocalBytes) || (remote && remote.size > maxRemoteBytes)) {
+              summary.skippedLargeFiles++;
+              continue;
+            }
+
+            // Case 1: Only exists locally
+            if (local && !remote) {
+              if (prev) {
+                const precheck =
+                  verifiedLocalDeletes.get(canonicalPath) ?? {
+                    unchanged: false,
+                    verified: await readVerifiedLocal(targetLocalPath),
+                  };
+
+                if (precheck.unchanged) {
+                  if (!allowLocalDeletes) continue;
+                  await this.safeTrashLocal(adapter, targetLocalPath);
+                  delete nextIndex[canonicalPath];
+                  summary.deletedLocal++;
+                  opsSinceCheckpoint++;
+                  await maybeCheckpoint();
+                  continue;
+                }
+
+                const up = await this.uploadFile(
+                  vaultRootId,
+                  canonicalPath,
+                  precheck.verified.buf
+                );
+                nextIndex[canonicalPath] = {
+                  path: canonicalPath,
+                  remoteId: up.id,
+                  localMtime: precheck.verified.mtime,
+                  remoteMtime: up.mtime,
+                  size: precheck.verified.size,
+                  sha256: precheck.verified.sha256,
+                  encKeyId: currentEncKeyId,
+                };
+                summary.uploaded++;
+                opsSinceCheckpoint++;
+                await maybeCheckpoint();
+                continue;
+              }
+
+              const verified = await readVerifiedLocal(targetLocalPath);
+              const up = await this.uploadFile(vaultRootId, canonicalPath, verified.buf);
+              nextIndex[canonicalPath] = {
+                path: canonicalPath,
+                remoteId: up.id,
+                localMtime: verified.mtime,
+                remoteMtime: up.mtime,
+                size: verified.size,
+                sha256: verified.sha256,
+                encKeyId: currentEncKeyId,
+              };
+              summary.uploaded++;
+              opsSinceCheckpoint++;
+              await maybeCheckpoint();
+              continue;
+            }
+
+            // Case 2: Only exists remotely
+            if (!local && remote) {
+              const remoteUnchanged =
+                prev &&
+                remote.id === prev.remoteId &&
+                remote.mtime === prev.remoteMtime &&
+                remote.duplicateIds.length === 0;
+              if (remoteUnchanged) {
+                if (!allowRemoteDeletes) continue;
+                await this.trashRemoteItem(remote.id);
+                delete nextIndex[canonicalPath];
+                summary.deletedRemote++;
+                opsSinceCheckpoint++;
+                await maybeCheckpoint();
+                continue;
+              }
+
+              const buf = await this.downloadFile(remote.id);
+              const remoteSha = await sha256Hex(buf);
+              await writeLocalAndRecord(canonicalPath, remote.id, remote.mtime, buf, remoteSha);
+              summary.downloaded++;
+
+              if (remote.duplicateIds.length > 0) {
+                await reconcileRemoteDuplicates(
+                  canonicalPath,
+                  remote.duplicateIds,
+                  new Set([remoteSha])
+                );
+              }
+              opsSinceCheckpoint++;
+              await maybeCheckpoint();
+              continue;
+            }
+
+            // Case 3: Deleted on both sides
+            if (!local && !remote) {
+              if (prev) {
+                delete nextIndex[canonicalPath];
+                opsSinceCheckpoint++;
+              }
+              continue;
+            }
+
+            // Case 4: Exists on both sides
+            if (local && remote) {
+              const encKeyChanged =
+                Boolean(prev) && (prev!.encKeyId ?? "plain") !== currentEncKeyId;
+              const hasRemoteDuplicates = remote.duplicateIds.length > 0;
+
+              const metaLocalSame =
+                Boolean(prev) &&
+                local.size === prev.size &&
+                local.mtime === prev.localMtime;
+              const metaRemoteSame =
+                Boolean(prev) &&
+                remote.id === prev.remoteId &&
+                remote.mtime === prev.remoteMtime;
+
+              if (metaLocalSame && metaRemoteSame && !encKeyChanged && !hasRemoteDuplicates) {
+                continue;
+              }
+
+              const verifiedLocal = await readVerifiedLocal(targetLocalPath);
+              const localChanged = !prev || verifiedLocal.sha256 !== prev.sha256;
+              const remoteChanged =
+                !prev ||
+                remote.id !== prev.remoteId ||
+                remote.mtime !== prev.remoteMtime ||
+                hasRemoteDuplicates;
+
+              if (!localChanged && !remoteChanged && !encKeyChanged) {
+                nextIndex[canonicalPath] = {
+                  ...prev!,
+                  localMtime: verifiedLocal.mtime,
+                };
+                opsSinceCheckpoint++;
+                continue;
+              }
+
+              // Local content changed OR E2EE setting/password changed while remote is untouched (R2-BUG-02)
+              if ((localChanged || encKeyChanged) && !remoteChanged) {
+                const up = await this.uploadFile(
+                  vaultRootId,
+                  canonicalPath,
+                  verifiedLocal.buf,
+                  remote.id
+                );
+                nextIndex[canonicalPath] = {
+                  path: canonicalPath,
+                  remoteId: up.id,
+                  localMtime: verifiedLocal.mtime,
+                  remoteMtime: up.mtime,
+                  size: verifiedLocal.size,
+                  sha256: verifiedLocal.sha256,
+                  encKeyId: currentEncKeyId,
+                };
+                summary.uploaded++;
+                opsSinceCheckpoint++;
+                await maybeCheckpoint();
+                continue;
+              }
+
+              if (!localChanged && remoteChanged && !hasRemoteDuplicates) {
+                const remoteBuf = await this.downloadFile(remote.id);
+                const remoteSha = await sha256Hex(remoteBuf);
+                await writeLocalAndRecord(
+                  canonicalPath,
+                  remote.id,
+                  remote.mtime,
+                  remoteBuf,
+                  remoteSha
+                );
+                summary.downloaded++;
+                opsSinceCheckpoint++;
+                await maybeCheckpoint();
+                continue;
+              }
+
+              // Both sides changed, !prev on both sides, or concurrent duplicate sibling files exist on Drive (R2-BUG-05)
+              const remoteBuf = await this.downloadFile(remote.id);
+              const remoteSha = await sha256Hex(remoteBuf);
+
+              if (hasRemoteDuplicates) {
+                await reconcileRemoteDuplicates(
+                  canonicalPath,
+                  remote.duplicateIds,
+                  new Set([verifiedLocal.sha256, remoteSha])
+                );
+              }
+
+              if (verifiedLocal.sha256 === remoteSha) {
+                nextIndex[canonicalPath] = {
+                  path: canonicalPath,
+                  remoteId: remote.id,
+                  localMtime: verifiedLocal.mtime,
+                  remoteMtime: remote.mtime,
+                  size: verifiedLocal.size,
+                  sha256: remoteSha,
+                  encKeyId: currentEncKeyId,
+                };
+                opsSinceCheckpoint++;
+                await maybeCheckpoint();
+                continue;
+              }
+
+              if (
+                isFreshBootstrap &&
+                !prev &&
+                canonicalPath.startsWith(`${CANONICAL_CONFIG_DIR}/`)
+              ) {
+                const backupCanonical = await allocateUniqueConflictCanonical(canonicalPath);
+                const backupLocal = toLocalPath(backupCanonical, configDir);
+                await this.ensureLocalParentDirs(adapter, backupLocal);
+                await this.writeLocalFile(adapter, backupLocal, verifiedLocal.buf);
+
+                await writeLocalAndRecord(
+                  canonicalPath,
+                  remote.id,
+                  remote.mtime,
+                  remoteBuf,
+                  remoteSha
+                );
+                summary.downloaded++;
+                opsSinceCheckpoint++;
+                await maybeCheckpoint();
+                continue;
+              }
+
+              summary.conflicts++;
+              if (this.settings.conflictStrategy === "keep-both") {
+                await saveConflictAndMaybeUpload(canonicalPath, remoteBuf, remoteSha);
+
+                const up = await this.uploadFile(
+                  vaultRootId,
+                  canonicalPath,
+                  verifiedLocal.buf,
+                  remote.id
+                );
+                nextIndex[canonicalPath] = {
+                  path: canonicalPath,
+                  remoteId: up.id,
+                  localMtime: verifiedLocal.mtime,
+                  remoteMtime: up.mtime,
+                  size: verifiedLocal.size,
+                  sha256: verifiedLocal.sha256,
+                  encKeyId: currentEncKeyId,
+                };
+                summary.uploaded++;
+              } else if (verifiedLocal.mtime >= remote.mtime) {
+                const up = await this.uploadFile(
+                  vaultRootId,
+                  canonicalPath,
+                  verifiedLocal.buf,
+                  remote.id
+                );
+                nextIndex[canonicalPath] = {
+                  path: canonicalPath,
+                  remoteId: up.id,
+                  localMtime: verifiedLocal.mtime,
+                  remoteMtime: up.mtime,
+                  size: verifiedLocal.size,
+                  sha256: verifiedLocal.sha256,
+                  encKeyId: currentEncKeyId,
+                };
+                summary.uploaded++;
+              } else {
+                await writeLocalAndRecord(
+                  canonicalPath,
+                  remote.id,
+                  remote.mtime,
+                  remoteBuf,
+                  remoteSha
+                );
+                summary.downloaded++;
+              }
+              opsSinceCheckpoint++;
+              await maybeCheckpoint();
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            summary.errors.push(`${canonicalPath}: ${msg}`);
+          }
+        }
+      });
+
+      // --- Two-pass empty folder sync (Pass 1: shallowest-first creations; Pass 2: deepest-first deletions, R2-BUG-06) ---
+      if (this.settings.syncEmptyFolders) {
+        const allFolderPaths = new Set<string>([
+          ...localScan.folders,
+          ...remoteScan.folders.keys(),
+          ...Object.keys(prevFolders),
+        ]);
+        const shallowFirst = [...allFolderPaths].sort(
+          (a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b)
+        );
+        const deepFirst = [...shallowFirst].reverse();
+
+        const foldersWithSyncedFiles = new Set<string>();
+        for (const p of Object.keys(nextIndex)) {
+          const parts = p.split("/");
+          parts.pop();
+          let cur = "";
+          for (const seg of parts) {
+            cur = cur ? `${cur}/${seg}` : seg;
+            foldersWithSyncedFiles.add(cur);
+          }
+        }
+
+        // Pass 1: Create new folders shallowest-first
+        for (const folderPath of shallowFirst) {
+          if (!shouldSyncFolder(folderPath, configDir, this.settings)) continue;
+          const hasLocal = localScan.folders.has(folderPath);
+          const remoteId = remoteScan.folders.get(folderPath);
+          const wasSynced = Boolean(prevFolders[folderPath]);
+
+          try {
+            if (hasLocal && !remoteId && !wasSynced) {
+              let parent = vaultRootId;
+              for (const seg of folderPath.split("/")) {
+                parent = await this.findOrCreateFolder(seg, parent);
+              }
+              nextFolders[folderPath] = parent;
+            } else if (!hasLocal && remoteId && !wasSynced) {
+              const locFolder = toLocalPath(folderPath, configDir);
+              await this.ensureLocalParentDirs(adapter, `${locFolder}/.keep`, async (p) =>
+                toLocalPath(await allocateUniqueConflictCanonical(p), configDir)
+              );
+              if (!(await adapter.exists(locFolder))) {
+                await adapter.mkdir(locFolder);
+              }
+              nextFolders[folderPath] = remoteId;
+            } else if (hasLocal && remoteId) {
+              nextFolders[folderPath] = remoteId;
+            }
+          } catch (err) {
+            summary.errors.push(
+              `Folder ${folderPath}: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+
+        // Pass 2: Remove deleted empty folders deepest-first so children are deleted before parents
+        for (const folderPath of deepFirst) {
+          if (!shouldSyncFolder(folderPath, configDir, this.settings)) continue;
+          const hasLocal = localScan.folders.has(folderPath);
+          const remoteId = remoteScan.folders.get(folderPath);
+          const wasSynced = Boolean(prevFolders[folderPath]);
+
+          try {
+            if (hasLocal && !remoteId && wasSynced) {
+              if (!foldersWithSyncedFiles.has(folderPath)) {
+                const locFolder = toLocalPath(folderPath, configDir);
+                if (await adapter.exists(locFolder)) {
+                  const listed = await adapter.list(locFolder);
+                  if (listed.files.length === 0 && listed.folders.length === 0) {
+                    await this.safeTrashLocal(adapter, locFolder);
+                    delete nextFolders[folderPath];
+                  }
+                } else {
+                  delete nextFolders[folderPath];
+                }
+              }
+            } else if (!hasLocal && remoteId && wasSynced) {
+              if (!foldersWithSyncedFiles.has(folderPath)) {
+                await this.trashRemoteItem(remoteId);
+                delete nextFolders[folderPath];
+              }
+            } else if (!hasLocal && !remoteId) {
+              delete nextFolders[folderPath];
+            }
+          } catch (err) {
+            summary.errors.push(
+              `Folder ${folderPath}: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+      }
+    } finally {
+      this.syncIndexData.scopeKey = currentScopeKey;
+      this.syncIndexData.files = nextIndex;
+      this.syncIndexData.folders = nextFolders;
+      await maybeCheckpoint(true);
+    }
+
+    this.settings.lastSyncTime = Date.now();
+    await this.saveSettings();
+    return summary;
+  }
+}

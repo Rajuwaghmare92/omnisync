@@ -1,0 +1,567 @@
+import { App, Notice, Platform, PluginSettingTab, Setting, TextComponent } from "obsidian";
+import {
+  buildGoogleAuthUrl,
+  DEFAULT_REDIRECT_URI,
+  exchangeGoogleAuthCode,
+  generatePkcePair,
+  runDesktopLoopbackOAuth,
+} from "./googleDrive";
+import type OmniSyncPlugin from "./main";
+
+interface DeviceTransferBundle {
+  v: 1;
+  cid: string;
+  cs: string;
+  rt: string;
+  root: string;
+  e2ee: boolean;
+}
+
+function encodeTransferBundle(bundle: DeviceTransferBundle): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(bundle));
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return `OMNISYNC1:${btoa(bin)}`;
+}
+
+function decodeTransferBundle(code: string): DeviceTransferBundle {
+  const trimmed = code.trim();
+  if (!trimmed.startsWith("OMNISYNC1:")) {
+    throw new Error("Invalid setup bundle format (must start with OMNISYNC1:).");
+  }
+  const bin = atob(trimmed.slice("OMNISYNC1:".length));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const parsed = JSON.parse(new TextDecoder().decode(bytes)) as Partial<DeviceTransferBundle>;
+  if (parsed.v !== 1 || !parsed.cid || !parsed.rt) {
+    throw new Error("Incomplete setup bundle.");
+  }
+  return {
+    v: 1,
+    cid: parsed.cid,
+    cs: parsed.cs ?? "",
+    rt: parsed.rt,
+    root: parsed.root ?? "OmniSync-Obsidian",
+    e2ee: Boolean(parsed.e2ee),
+  };
+}
+
+export class OmniSyncSettingTab extends PluginSettingTab {
+  private authCodeInput = "";
+  private importBundleInput = "";
+  private precomputedPkceChallenge = "";
+  private isSigningIn = false;
+
+  constructor(app: App, private plugin: OmniSyncPlugin) {
+    super(app, plugin);
+  }
+
+  private bindBlurFlush(text: TextComponent): void {
+    text.inputEl.addEventListener("blur", () => {
+      void this.plugin.flushPendingSave();
+    });
+  }
+
+  /**
+   * Pre-generates and persists a PKCE verifier+challenge before the user taps "Open sign-in link"
+   * so navigation runs synchronously inside the tap gesture (never blocked by iOS WKWebView popup rules)
+   * AND survives iOS suspending Obsidian while the user switches to Safari + 2FA Authenticator.
+   */
+  private async preparePkceReady(): Promise<void> {
+    const pkce = await generatePkcePair();
+    this.precomputedPkceChallenge = pkce.codeChallenge;
+    this.plugin.settings.pendingPkceVerifier = pkce.codeVerifier;
+    await this.plugin.saveSettings();
+  }
+
+  display(): void {
+    const { containerEl } = this;
+    containerEl.empty();
+
+    if (!this.precomputedPkceChallenge) {
+      void this.preparePkceReady();
+    }
+
+    // --- Section 1: Google Drive ---
+    new Setting(containerEl).setName("Google Drive sync").setHeading();
+
+    const isConnected = Boolean(this.plugin.settings.googleRefreshToken);
+    const lastSyncStr = this.plugin.settings.lastSyncTime
+      ? `Last sync: ${new Date(this.plugin.settings.lastSyncTime).toLocaleString()}`
+      : "Never synced";
+    containerEl.createEl("p", {
+      text: isConnected
+        ? `Connected (${this.plugin.lastStatusText} • ${lastSyncStr})`
+        : "Not connected. Enter your Google Cloud Desktop OAuth Client ID and Client Secret below, or import a setup bundle from another connected device.",
+      cls: isConnected ? "omnisync-status-ok" : "omnisync-status-warn",
+    });
+
+    if (isConnected) {
+      new Setting(containerEl)
+        .setName("Quick actions")
+        .setDesc("Trigger an immediate sync, verify connectivity, or disconnect this device.")
+        .addButton((btn) =>
+          btn
+            .setButtonText("Sync now")
+            .setCta()
+            .onClick(async () => {
+              await this.plugin.triggerCloudSync(true);
+              this.display();
+            })
+        )
+        .addButton((btn) =>
+          btn.setButtonText("Test connection").onClick(async () => {
+            await this.plugin.testGoogleConnection();
+          })
+        )
+        .addButton((btn) =>
+          btn
+            .setButtonText("Disconnect")
+            .setWarning()
+            .onClick(async () => {
+              await this.plugin.resetSyncState(true);
+              new Notice("Disconnected from Google Drive and cleared local sync state.");
+              this.display();
+            })
+        );
+
+      new Setting(containerEl)
+        .setName("Pair another device (iOS / Android / Desktop)")
+        .setDesc(
+          "Copies an OAuth setup bundle to your clipboard so you can connect iPhone, iPad, Android, or another computer in one paste without repeating browser sign-in (your E2EE password is excluded for security)."
+        )
+        .addButton((btn) =>
+          btn.setButtonText("Copy setup bundle").onClick(async () => {
+            const bundle = encodeTransferBundle({
+              v: 1,
+              cid: this.plugin.settings.googleClientId,
+              cs: this.plugin.settings.googleClientSecret,
+              rt: this.plugin.settings.googleRefreshToken,
+              root: this.plugin.settings.remoteRootFolderName,
+              e2ee: this.plugin.settings.encryptionEnabled,
+            });
+            await navigator.clipboard.writeText(bundle);
+            new Notice("Setup bundle copied! Paste it into 'Import setup bundle' on your iPhone/other device.");
+          })
+        );
+    }
+
+    new Setting(containerEl)
+      .setName("Enable automatic Google Drive sync")
+      .setDesc("Sync your vault automatically on startup and on the configured schedule.")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.syncEnabled)
+          .onChange(async (val) => {
+            this.plugin.settings.syncEnabled = val;
+            await this.plugin.saveSettings();
+            this.plugin.restartTimers();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Import setup bundle (fast iOS / mobile setup)")
+      .setDesc("Paste an OMNISYNC1:... setup bundle copied from your connected Windows/Mac desktop.")
+      .addText((text) =>
+        text.setPlaceholder("OMNISYNC1:...").onChange((val) => {
+          this.importBundleInput = val.trim();
+        })
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Import").onClick(async () => {
+          if (!this.importBundleInput) {
+            new Notice("Paste the OMNISYNC1:... setup bundle first.");
+            return;
+          }
+          try {
+            const b = decodeTransferBundle(this.importBundleInput);
+            await this.plugin.resetSyncState(false);
+            this.plugin.settings.googleClientId = b.cid;
+            this.plugin.settings.googleClientSecret = b.cs;
+            this.plugin.settings.googleRefreshToken = b.rt;
+            this.plugin.settings.googleAccessToken = "";
+            this.plugin.settings.googleTokenExpiresAt = 0;
+            this.plugin.settings.remoteRootFolderName = b.root;
+            this.plugin.settings.encryptionEnabled = b.e2ee;
+            this.importBundleInput = "";
+            await this.plugin.saveSettings();
+            new Notice(
+              b.e2ee
+                ? "Connected! Enter your E2EE encryption password below, then tap Sync now."
+                : "Connected to Google Drive! Tap Sync now to start."
+            );
+            this.display();
+          } catch (err) {
+            new Notice(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Google OAuth Client ID")
+      .setDesc("From Google Cloud Console (OAuth 2.0 Desktop app client).")
+      .addText((text) => {
+        this.bindBlurFlush(text);
+        text
+          .setPlaceholder("xxxx.apps.googleusercontent.com")
+          .setValue(this.plugin.settings.googleClientId)
+          .onChange((val) => {
+            this.plugin.settings.googleClientId = val.trim();
+            this.plugin.saveSettingsDebounced();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName("Google OAuth Client Secret")
+      .addText((text) => {
+        text.inputEl.type = "password";
+        this.bindBlurFlush(text);
+        text
+          .setPlaceholder("GOCSPX-...")
+          .setValue(this.plugin.settings.googleClientSecret)
+          .onChange((val) => {
+            this.plugin.settings.googleClientSecret = val.trim();
+            this.plugin.saveSettingsDebounced();
+          });
+      });
+
+    if (Platform.isDesktopApp) {
+      new Setting(containerEl)
+        .setName("One-click Google sign-in (Desktop)")
+        .setDesc("Opens your browser and completes Google authorization automatically.")
+        .addButton((btn) =>
+          btn
+            .setButtonText(this.isSigningIn ? "Waiting for browser..." : "Sign in with Google")
+            .setCta()
+            .setDisabled(this.isSigningIn)
+            .onClick(async () => {
+              await this.plugin.flushPendingSave();
+              if (!this.plugin.settings.googleClientId) {
+                new Notice("Enter your Google OAuth Client ID first.");
+                return;
+              }
+              this.isSigningIn = true;
+              this.display();
+              try {
+                new Notice("Complete Google sign-in in your browser...");
+                const tokens = await runDesktopLoopbackOAuth(
+                  this.plugin.settings.googleClientId,
+                  this.plugin.settings.googleClientSecret
+                );
+                await this.plugin.resetSyncState(false);
+                this.plugin.settings.googleAccessToken = tokens.accessToken;
+                if (tokens.refreshToken) {
+                  this.plugin.settings.googleRefreshToken = tokens.refreshToken;
+                }
+                this.plugin.settings.googleTokenExpiresAt = tokens.expiresAt;
+                await this.plugin.saveSettings();
+                new Notice("Connected to Google Drive!");
+              } catch (err) {
+                new Notice(
+                  `Google sign-in failed: ${err instanceof Error ? err.message : String(err)}`
+                );
+              } finally {
+                this.isSigningIn = false;
+                this.display();
+              }
+            })
+        );
+    }
+
+    new Setting(containerEl)
+      .setName(Platform.isDesktopApp ? "Manual authorization fallback" : "Direct browser sign-in")
+      .setDesc(
+        "Step 1: Tap Open sign-in link (or Copy link into Safari). Step 2: After approving, copy the redirected http://127.0.0.1/?code=... URL from Safari's address bar and paste it below."
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Open sign-in link").onClick(() => {
+          // Synchronous navigation inside tap handler so iOS WKWebView never blocks window.open!
+          if (!this.plugin.settings.googleClientId) {
+            new Notice("Enter your Google OAuth Client ID first.");
+            return;
+          }
+          void this.plugin.flushPendingSave();
+          const url = buildGoogleAuthUrl(
+            this.plugin.settings.googleClientId,
+            DEFAULT_REDIRECT_URI,
+            this.precomputedPkceChallenge || undefined
+          );
+          window.open(url, "_blank");
+        })
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Copy link").onClick(async () => {
+          if (!this.plugin.settings.googleClientId) {
+            new Notice("Enter your Google OAuth Client ID first.");
+            return;
+          }
+          await this.plugin.flushPendingSave();
+          if (!this.precomputedPkceChallenge) {
+            await this.preparePkceReady();
+          }
+          const url = buildGoogleAuthUrl(
+            this.plugin.settings.googleClientId,
+            DEFAULT_REDIRECT_URI,
+            this.precomputedPkceChallenge || undefined
+          );
+          await navigator.clipboard.writeText(url);
+          new Notice("Sign-in URL copied! Open Safari and paste it into the address bar.");
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Redirect URL or authorization code")
+      .setDesc("Paste the full http://127.0.0.1/?code=... URL or the code itself.")
+      .addText((text) =>
+        text.setPlaceholder("http://127.0.0.1/?code=4/0A...").onChange((val) => {
+          this.authCodeInput = val.trim();
+        })
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Connect").onClick(async () => {
+          await this.plugin.flushPendingSave();
+          if (!this.authCodeInput) {
+            new Notice("Paste the redirected URL or authorization code first.");
+            return;
+          }
+          try {
+            const tokens = await exchangeGoogleAuthCode(
+              this.plugin.settings.googleClientId,
+              this.plugin.settings.googleClientSecret,
+              this.authCodeInput,
+              DEFAULT_REDIRECT_URI,
+              this.plugin.settings.pendingPkceVerifier || undefined
+            );
+            await this.plugin.resetSyncState(false);
+            this.plugin.settings.googleAccessToken = tokens.accessToken;
+            if (tokens.refreshToken) {
+              this.plugin.settings.googleRefreshToken = tokens.refreshToken;
+            }
+            this.plugin.settings.googleTokenExpiresAt = tokens.expiresAt;
+            this.plugin.settings.pendingPkceVerifier = "";
+            this.precomputedPkceChallenge = "";
+            this.authCodeInput = "";
+            await this.plugin.saveSettings();
+            new Notice("Connected to Google Drive!");
+            this.display();
+          } catch (err) {
+            new Notice(
+              `Authorization failed: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Remote root folder name")
+      .setDesc("Folder path in Google Drive to store synced vaults (nested paths like Backups/Obsidian are supported).")
+      .addText((text) => {
+        this.bindBlurFlush(text);
+        text
+          .setValue(this.plugin.settings.remoteRootFolderName)
+          .onChange((val) => {
+            this.plugin.settings.remoteRootFolderName = val.trim() || "OmniSync-Obsidian";
+            this.plugin.saveSettingsDebounced();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName("Auto-sync interval (minutes)")
+      .setDesc("Whole minutes between automatic syncs (minimum 1, or 0 to disable).")
+      .addText((text) => {
+        this.bindBlurFlush(text);
+        text
+          .setValue(String(this.plugin.settings.syncIntervalMinutes))
+          .onChange((val) => {
+            const parsed = Number(val);
+            const safe =
+              !Number.isFinite(parsed) || parsed <= 0 ? 0 : Math.max(1, Math.round(parsed));
+            this.plugin.settings.syncIntervalMinutes = safe;
+            this.plugin.saveSettingsDebounced(500, true);
+          });
+      });
+
+    new Setting(containerEl)
+      .setName("Conflict resolution")
+      .setDesc("Keep both preserves a .md conflict copy so offline edits are never lost.")
+      .addDropdown((dd) =>
+        dd
+          .addOption("keep-both", "Keep both (recommended, zero data loss)")
+          .addOption("newest-wins", "Newest modification time wins")
+          .setValue(this.plugin.settings.conflictStrategy)
+          .onChange(async (val) => {
+            this.plugin.settings.conflictStrategy = val as "newest-wins" | "keep-both";
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Maximum file size (MB)")
+      .setDesc("Skip individual attachments larger than this limit to prevent mobile memory crashes.")
+      .addText((text) => {
+        this.bindBlurFlush(text);
+        text
+          .setValue(String(this.plugin.settings.maxFileSizeMB))
+          .onChange((val) => {
+            const parsed = Number(val);
+            this.plugin.settings.maxFileSizeMB =
+              !Number.isFinite(parsed) || parsed < 1 ? 50 : Math.min(500, Math.round(parsed));
+            this.plugin.saveSettingsDebounced();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName("Maximum deletions per sync")
+      .setDesc("Safety limit blocking accidental mass-deletions in a single sync (set 0 for unlimited).")
+      .addText((text) => {
+        this.bindBlurFlush(text);
+        text
+          .setValue(String(this.plugin.settings.maxDeletionsPerSync))
+          .onChange((val) => {
+            const parsed = Number(val);
+            this.plugin.settings.maxDeletionsPerSync =
+              !Number.isFinite(parsed) || parsed < 0 ? 50 : Math.round(parsed);
+            this.plugin.saveSettingsDebounced();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName("Sync empty folders")
+      .setDesc("Sync newly created empty folders across devices.")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.syncEmptyFolders).onChange(async (val) => {
+          this.plugin.settings.syncEmptyFolders = val;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    // --- Section 2: Config & Plugins Sync ---
+    new Setting(containerEl).setName("Plugins, themes, and settings sync").setHeading();
+
+    new Setting(containerEl)
+      .setName("Sync community plugins")
+      .setDesc("Syncs full plugin code (main.js, manifest.json, styles.css) and plugin data.")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.syncPlugins).onChange(async (val) => {
+          this.plugin.settings.syncPlugins = val;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Sync themes")
+      .setDesc("Syncs installed community themes.")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.syncThemes).onChange(async (val) => {
+          this.plugin.settings.syncThemes = val;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Sync CSS snippets")
+      .setDesc("Syncs custom CSS snippets.")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.syncSnippets).onChange(async (val) => {
+          this.plugin.settings.syncSnippets = val;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Sync app settings and hotkeys")
+      .setDesc("Syncs core preferences, appearance, hotkeys, and enabled plugin lists (excludes workspace layout).")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.syncAppSettings).onChange(async (val) => {
+          this.plugin.settings.syncAppSettings = val;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    // --- Section 3: E2EE ---
+    new Setting(containerEl).setName("End-to-end encryption").setHeading();
+
+    new Setting(containerEl)
+      .setName("Enable end-to-end encryption (AES-256-GCM)")
+      .setDesc(
+        "Encrypts all files locally before upload (and automatically encrypts existing remote files on next sync). Use the exact same password on every device."
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.encryptionEnabled).onChange(async (val) => {
+          if (val && !this.plugin.settings.encryptionPassword.trim()) {
+            new Notice("Enter an encryption password below before syncing.");
+          }
+          this.plugin.settings.encryptionEnabled = val;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Encryption password")
+      .addText((text) => {
+        text.inputEl.type = "password";
+        this.bindBlurFlush(text);
+        text
+          .setPlaceholder("Enter a strong passphrase")
+          .setValue(this.plugin.settings.encryptionPassword)
+          .onChange((val) => {
+            this.plugin.settings.encryptionPassword = val.trim();
+            this.plugin.saveSettingsDebounced();
+          });
+      });
+
+    // --- Section 4: Desktop Git Backup ---
+    new Setting(containerEl).setName("Desktop Git backup").setHeading();
+
+    if (!Platform.isDesktopApp) {
+      containerEl.createEl("p", {
+        text: "Git auto-backup runs on Desktop (Windows, macOS, Linux) so mobile and desktop never create conflicting Git commits.",
+      });
+    } else {
+      new Setting(containerEl)
+        .setName("Enable automatic Git backup")
+        .setDesc("Automatically commits and pushes vault changes to your Git repository.")
+        .addToggle((toggle) =>
+          toggle.setValue(this.plugin.settings.gitBackupEnabled).onChange(async (val) => {
+            this.plugin.settings.gitBackupEnabled = val;
+            await this.plugin.saveSettings();
+            this.plugin.restartTimers();
+          })
+        );
+
+      new Setting(containerEl)
+        .setName("Auto-backup interval (minutes)")
+        .setDesc("Whole minutes between automatic Git commits (minimum 1, or 0 to disable).")
+        .addText((text) => {
+          this.bindBlurFlush(text);
+          text
+            .setValue(String(this.plugin.settings.gitAutoCommitIntervalMinutes))
+            .onChange((val) => {
+              const parsed = Number(val);
+              const safe =
+                !Number.isFinite(parsed) || parsed <= 0 ? 0 : Math.max(1, Math.round(parsed));
+              this.plugin.settings.gitAutoCommitIntervalMinutes = safe;
+              this.plugin.saveSettingsDebounced(500, true);
+            });
+        });
+
+      new Setting(containerEl)
+        .setName("Auto-push to remote")
+        .setDesc("Pulls with rebase and pushes to your Git remote when configured.")
+        .addToggle((toggle) =>
+          toggle.setValue(this.plugin.settings.gitAutoPush).onChange(async (val) => {
+            this.plugin.settings.gitAutoPush = val;
+            await this.plugin.saveSettings();
+          })
+        );
+
+      new Setting(containerEl)
+        .setName("Run Git backup now")
+        .addButton((btn) =>
+          btn.setButtonText("Backup now").onClick(async () => {
+            await this.plugin.triggerGitBackup(true);
+          })
+        );
+    }
+  }
+}

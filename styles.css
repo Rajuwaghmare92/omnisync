@@ -1,0 +1,9 @@
+.omnisync-status-ok {
+  color: var(--text-success, #2ecc71);
+  font-weight: 600;
+}
+
+.omnisync-status-warn {
+  color: var(--text-warning, #e67e22);
+  font-weight: 600;
+}

@@ -1,0 +1,125 @@
+export interface SyncFileRecord {
+  path: string;
+  remoteId: string;
+  localMtime: number;
+  remoteMtime: number;
+  size: number;
+  sha256: string;
+  /** "plain" or 16-char hex fingerprint of the E2EE key used to upload this remote file */
+  encKeyId?: string;
+}
+
+export interface SyncIndexData {
+  scopeKey: string;
+  files: Record<string, SyncFileRecord>;
+  folders: Record<string, string>; // canonical folder path -> remote folder ID
+}
+
+export interface OmniSyncSettings {
+  // Google Drive OAuth2 (user's own Google Cloud OAuth credentials)
+  googleClientId: string;
+  googleClientSecret: string;
+  googleAccessToken: string;
+  googleRefreshToken: string;
+  googleTokenExpiresAt: number;
+  remoteRootFolderName: string;
+
+  // Sync behavior
+  syncEnabled: boolean;
+  syncIntervalMinutes: number;
+  syncOnStartup: boolean;
+  conflictStrategy: "newest-wins" | "keep-both";
+  maxFileSizeMB: number;
+  maxDeletionsPerSync: number;
+  syncEmptyFolders: boolean;
+
+  // .obsidian config sync toggles
+  syncPlugins: boolean;
+  syncThemes: boolean;
+  syncSnippets: boolean;
+  syncAppSettings: boolean;
+
+  // E2EE
+  encryptionEnabled: boolean;
+  encryptionPassword: string;
+
+  // Desktop Git Backup
+  gitBackupEnabled: boolean;
+  gitAutoCommitIntervalMinutes: number;
+  gitAutoPush: boolean;
+  gitCommitMessageTemplate: string;
+
+  // Metadata
+  lastSyncTime: number;
+  /** Persisted across iOS background restarts during Safari + 2FA app-switching */
+  pendingPkceVerifier?: string;
+  /** @deprecated Migrated to sync-index.json to avoid data.json write thrashing */
+  syncIndex?: Record<string, SyncFileRecord>;
+}
+
+export const DEFAULT_SETTINGS: OmniSyncSettings = {
+  googleClientId: "",
+  googleClientSecret: "",
+  googleAccessToken: "",
+  googleRefreshToken: "",
+  googleTokenExpiresAt: 0,
+  remoteRootFolderName: "OmniSync-Obsidian",
+
+  syncEnabled: false,
+  syncIntervalMinutes: 5,
+  syncOnStartup: true,
+  conflictStrategy: "keep-both",
+  maxFileSizeMB: 50,
+  maxDeletionsPerSync: 50,
+  syncEmptyFolders: true,
+
+  syncPlugins: true,
+  syncThemes: true,
+  syncSnippets: true,
+  syncAppSettings: true,
+
+  encryptionEnabled: false,
+  encryptionPassword: "",
+
+  gitBackupEnabled: false,
+  gitAutoCommitIntervalMinutes: 30,
+  gitAutoPush: true,
+  gitCommitMessageTemplate: "OmniSync backup: {{date}}",
+
+  lastSyncTime: 0,
+};
+
+export interface LocalFileEntry {
+  /** Canonical NFC forward-slash path (with `<configDir>/` mapped to `.obsidian/`) */
+  canonicalPath: string;
+  /** Exact path used on the local DataAdapter */
+  localPath: string;
+  mtime: number;
+  size: number;
+}
+
+export interface LocalScanResult {
+  files: Map<string, LocalFileEntry>;
+  /** Canonical NFC empty/non-empty synced folders (excluding root) */
+  folders: Set<string>;
+  /** Local case-insensitive collisions or portability warnings detected during scan */
+  collisions: string[];
+}
+
+export interface VaultFileOperations {
+  /** Writes a local vault file, updating live open Obsidian editors when applicable */
+  writeFile?: (localPath: string, data: ArrayBuffer) => Promise<void>;
+  /** Moves a local vault file to trash, updating Obsidian's File Explorer cache */
+  trashFile?: (localPath: string) => Promise<void>;
+}
+
+export interface SyncSummary {
+  uploaded: number;
+  downloaded: number;
+  deletedLocal: number;
+  deletedRemote: number;
+  conflicts: number;
+  skippedLargeFiles: number;
+  configUpdated: boolean;
+  errors: string[];
+}

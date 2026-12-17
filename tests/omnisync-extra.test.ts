@@ -425,4 +425,139 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
       fs.rmSync(tmpOut, { recursive: true, force: true });
     }
   });
+
+  it("propagates deletion from iPhone to Windows, Android, and Mac without ever reverting back to iPhone", async () => {
+    const devices = [
+      { name: "Windows", vault: new SimpleAdapter(), idx: { scopeKey: "", files: {}, folders: {} } as SyncIndexData },
+      { name: "iPhone", vault: new SimpleAdapter(), idx: { scopeKey: "", files: {}, folders: {} } as SyncIndexData },
+      { name: "Android", vault: new SimpleAdapter(), idx: { scopeKey: "", files: {}, folders: {} } as SyncIndexData },
+      { name: "Mac", vault: new SimpleAdapter(), idx: { scopeKey: "", files: {}, folders: {} } as SyncIndexData },
+    ];
+    const syncDev = (d: (typeof devices)[number]) =>
+      new GoogleDriveSyncClient(
+        makeSettings({ encryptionEnabled: true, encryptionPassword: "pw-4-dev" }),
+        "V4",
+        d.idx,
+        async () => {},
+        async (snap) => {
+          d.idx = snap;
+        }
+      ).syncVault(d.vault.asAdapter(), ".obsidian");
+
+    // Day 1: Windows creates Plan.md and all 4 devices sync it
+    devices[0].vault.writeText("Plan.md", "Original plan");
+    for (const d of devices) await syncDev(d);
+    for (const d of devices) expect(d.vault.readText("Plan.md")).toBe("Original plan");
+
+    // Day 2: iPhone deletes Plan.md and syncs
+    await devices[1].vault.asAdapter().remove("Plan.md");
+    const iosDel = await syncDev(devices[1]);
+    expect(iosDel.deletedRemote).toBe(1);
+
+    // Windows, Android, and Mac auto-sync -> ALL trash Plan.md locally, 0 re-uploads!
+    for (const idx of [0, 2, 3]) {
+      const r = await syncDev(devices[idx]);
+      expect(r.uploaded).toBe(0);
+      expect(r.deletedLocal).toBe(1);
+      expect(devices[idx].vault.readText("Plan.md")).toBeUndefined();
+    }
+
+    // iPhone syncs again -> Plan.md does NOT revert back!
+    const iosCheck = await syncDev(devices[1]);
+    expect(iosCheck.downloaded).toBe(0);
+    expect(devices[1].vault.readText("Plan.md")).toBeUndefined();
+  });
+
+  it("preserves offline edits on Android even if iPhone deleted the note remotely (delete-vs-edit safety)", async () => {
+    const win = new SimpleAdapter();
+    const ios = new SimpleAdapter();
+    const android = new SimpleAdapter();
+    let winIdx: SyncIndexData = { scopeKey: "", files: {}, folders: {} };
+    let iosIdx: SyncIndexData = { scopeKey: "", files: {}, folders: {} };
+    let andIdx: SyncIndexData = { scopeKey: "", files: {}, folders: {} };
+
+    const syncOne = async (v: SimpleAdapter, idx: SyncIndexData, setIdx: (s: SyncIndexData) => void) =>
+      new GoogleDriveSyncClient(makeSettings(), "V", idx, async () => {}, async (s) => setIdx(s)).syncVault(
+        v.asAdapter(),
+        ".obsidian"
+      );
+
+    win.writeText("Draft.md", "v1");
+    await syncOne(win, winIdx, (s) => (winIdx = s));
+    await syncOne(ios, iosIdx, (s) => (iosIdx = s));
+    await syncOne(android, andIdx, (s) => (andIdx = s));
+
+    // iPhone deletes Draft.md and syncs; meanwhile Android edits Draft.md offline
+    await ios.asAdapter().remove("Draft.md");
+    await syncOne(ios, iosIdx, (s) => (iosIdx = s));
+
+    android.writeText("Draft.md", "v2 important offline edit on Android");
+    const andRes = await syncOne(android, andIdx, (s) => (andIdx = s));
+    expect(andRes.uploaded).toBe(1);
+
+    // iPhone syncs and receives Android's preserved edit
+    await syncOne(ios, iosIdx, (s) => (iosIdx = s));
+    expect(ios.readText("Draft.md")).toBe("v2 important offline edit on Android");
+  });
+
+  it("handles full file rename (A.md -> B.md) across Windows, iPhone, and Mac cleanly", async () => {
+    const win = new SimpleAdapter();
+    const ios = new SimpleAdapter();
+    let winIdx: SyncIndexData = { scopeKey: "", files: {}, folders: {} };
+    let iosIdx: SyncIndexData = { scopeKey: "", files: {}, folders: {} };
+
+    const syncOne = async (v: SimpleAdapter, idx: SyncIndexData, setIdx: (s: SyncIndexData) => void) =>
+      new GoogleDriveSyncClient(makeSettings(), "V", idx, async () => {}, async (s) => setIdx(s)).syncVault(
+        v.asAdapter(),
+        ".obsidian"
+      );
+
+    win.writeText("OldName.md", "Content");
+    await syncOne(win, winIdx, (s) => (winIdx = s));
+    await syncOne(ios, iosIdx, (s) => (iosIdx = s));
+
+    await win.asAdapter().remove("OldName.md");
+    win.writeText("NewName.md", "Content updated");
+    await syncOne(win, winIdx, (s) => (winIdx = s));
+
+    const iosRes = await syncOne(ios, iosIdx, (s) => (iosIdx = s));
+    expect(iosRes.deletedLocal).toBe(1);
+    expect(iosRes.downloaded).toBe(1);
+    expect(ios.readText("OldName.md")).toBeUndefined();
+    expect(ios.readText("NewName.md")).toBe("Content updated");
+  });
+
+  it("converges sequential 4-device ping-pong edits on the same E2EE note with 0 conflicts", async () => {
+    const devs = ["Win", "iOS", "Android", "Mac"].map(() => ({
+      v: new SimpleAdapter(),
+      idx: { scopeKey: "", files: {}, folders: {} } as SyncIndexData,
+    }));
+    const syncD = (d: (typeof devs)[number]) =>
+      new GoogleDriveSyncClient(
+        makeSettings({ encryptionEnabled: true, encryptionPassword: "ping-pong-key" }),
+        "PingPong",
+        d.idx,
+        async () => {},
+        async (s) => {
+          d.idx = s;
+        }
+      ).syncVault(d.v.asAdapter(), ".obsidian");
+
+    devs[0].v.writeText("Shared.md", "Step 0");
+    for (const d of devs) await syncD(d);
+
+    for (let round = 1; round <= 3; round++) {
+      const editor = devs[round % devs.length];
+      editor.v.writeText("Shared.md", `Step ${round}`);
+      const up = await syncD(editor);
+      expect(up.conflicts).toBe(0);
+      for (const d of devs) {
+        if (d !== editor) {
+          const r = await syncD(d);
+          expect(r.conflicts).toBe(0);
+        }
+        expect(d.v.readText("Shared.md")).toBe(`Step ${round}`);
+      }
+    }
+  });
 });

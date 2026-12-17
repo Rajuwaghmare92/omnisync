@@ -1914,8 +1914,10 @@ export class GoogleDriveSyncClient {
                 Boolean(prev) && (prev.encKeyId ?? "plain") !== currentEncKeyId;
               const hasRemoteDuplicates = remote.duplicateIds.length > 0;
 
+              const SKIP_HASH_THRESHOLD_BYTES = 1024 * 1024; // Only trust mtime+size fast-path for large (>1 MB) attachments
               const metaLocalSame =
                 Boolean(prev) &&
+                local.size > SKIP_HASH_THRESHOLD_BYTES &&
                 local.size === prev.size &&
                 local.mtime === prev.localMtime;
               const metaRemoteSame =

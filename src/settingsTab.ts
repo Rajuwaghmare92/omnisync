@@ -573,9 +573,12 @@ export class OmniSyncSettingTab extends PluginSettingTab {
         })
       );
 
+    let passwordInputEl: HTMLInputElement | null = null;
     new Setting(containerEl)
       .setName("Encryption password")
+      .setDesc("Tap Show to verify your passphrase matches across devices.")
       .addText((text) => {
+        passwordInputEl = text.inputEl;
         text.inputEl.type = "password";
         this.bindBlurFlush(text);
         text
@@ -585,7 +588,17 @@ export class OmniSyncSettingTab extends PluginSettingTab {
             this.plugin.settings.encryptionPassword = val.trim();
             this.plugin.saveSettingsDebounced();
           });
-      });
+      })
+      .addButton((btn) =>
+        btn
+          .setButtonText("Show")
+          .onClick(() => {
+            if (!passwordInputEl) return;
+            const reveal = passwordInputEl.type === "password";
+            passwordInputEl.type = reveal ? "text" : "password";
+            btn.setButtonText(reveal ? "Hide" : "Show");
+          })
+      );
 
     // --- Section 4: Desktop Git Backup ---
     new Setting(containerEl).setName("Desktop Git backup").setHeading();

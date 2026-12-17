@@ -1,3 +1,4 @@
+import { execFileSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -396,6 +397,32 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
       expect(res.committed).toBe(true);
     } finally {
       fs.rmSync(tmpVault, { recursive: true, force: true });
+    }
+  });
+
+  it("decrypts both V1 and V2 E2EE backups offline via standalone scripts/decrypt-backup.mjs", async () => {
+    const tmpEnc = fs.mkdtempSync(path.join(os.tmpdir(), "omnisync-enc-"));
+    const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), "omnisync-out-"));
+    try {
+      const pw = "recovery-passphrase-2026";
+      fs.mkdirSync(path.join(tmpEnc, "Sub"), { recursive: true });
+      const v1Cipher = await encryptBuffer(new TextEncoder().encode("V1 Note").buffer, pw);
+      const v2Cipher = await encryptBuffer(
+        new TextEncoder().encode("V2 Note").buffer,
+        pw,
+        "Sub/NoteV2.md"
+      );
+      fs.writeFileSync(path.join(tmpEnc, "NoteV1.md"), new Uint8Array(v1Cipher));
+      fs.writeFileSync(path.join(tmpEnc, "Sub", "NoteV2.md"), new Uint8Array(v2Cipher));
+
+      const scriptPath = path.resolve(__dirname, "../scripts/decrypt-backup.mjs");
+      execFileSync("node", [scriptPath, tmpEnc, tmpOut, pw]);
+
+      expect(fs.readFileSync(path.join(tmpOut, "NoteV1.md"), "utf8")).toBe("V1 Note");
+      expect(fs.readFileSync(path.join(tmpOut, "Sub", "NoteV2.md"), "utf8")).toBe("V2 Note");
+    } finally {
+      fs.rmSync(tmpEnc, { recursive: true, force: true });
+      fs.rmSync(tmpOut, { recursive: true, force: true });
     }
   });
 });

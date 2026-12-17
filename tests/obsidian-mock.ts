@@ -1,3 +1,7 @@
+if (typeof window === "undefined") {
+  (globalThis as unknown as { window: typeof globalThis }).window = globalThis;
+}
+
 export const requestUrl = async (_req?: unknown) => ({
   status: 200,
   headers: {} as Record<string, string>,

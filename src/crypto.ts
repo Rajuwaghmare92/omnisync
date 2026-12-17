@@ -131,7 +131,7 @@ export async function decryptBuffer(
         ...(additionalData ? { additionalData: additionalData as BufferSource } : {}),
       },
       key,
-      ciphertext as BufferSource
+      ciphertext
     );
   } catch {
     throw new Error(

@@ -1,8 +1,8 @@
 {
   "id": "omni-gitdrive-sync",
   "name": "Omni GitDrive Sync",
-  "version": "1.0.0",
-  "minAppVersion": "1.5.0",
+  "version": "1.0.1",
+  "minAppVersion": "1.6.0",
   "description": "All-in-one sync: Google Drive (with E2EE and full plugins/themes sync) plus automatic Desktop Git backup.",
   "author": "Raju Waghmare",
   "authorUrl": "https://github.com/Rajuwaghmare92",

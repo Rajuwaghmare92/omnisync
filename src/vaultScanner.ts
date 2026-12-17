@@ -13,7 +13,7 @@ const IGNORED_SEGMENTS = new Set([
 ]);
 
 const WINDOWS_RESERVED_BASENAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
-// eslint-disable-next-line no-control-regex
+// eslint-disable-next-line no-control-regex -- Reject ASCII control characters 0x00-0x1F across all OSes
 const ILLEGAL_CROSS_OS_CHARS = /[\x00-\x1f\x7f<>:"\\|?*\u202a-\u202e\u2066-\u2069]/;
 const MAX_SEGMENT_UTF8_BYTES = 255;
 const UTF8_ENCODER = new TextEncoder();

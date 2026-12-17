@@ -46,6 +46,7 @@ jobs:
           name: Omni GitDrive Sync ${{ github.ref_name }}
           draft: false
           prerelease: false
+          generate_release_notes: true
           files: |
             main.js
             manifest.json

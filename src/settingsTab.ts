@@ -513,7 +513,7 @@ export class OmniSyncSettingTab extends PluginSettingTab {
       );
 
     // --- Section 2: Config & Plugins Sync ---
-    new Setting(containerEl).setName("Plugins, themes, and settings sync").setHeading();
+    new Setting(containerEl).setName("Plugins, themes, and configuration sync").setHeading();
 
     new Setting(containerEl)
       .setName("Sync community plugins")

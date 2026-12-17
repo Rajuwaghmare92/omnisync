@@ -55,17 +55,17 @@ export function buildSecretPathsToUntrack(
   return secretFiles;
 }
 
-function buildGitEnv(): NodeJS.ProcessEnv {
-  const proc = globalThis.process;
+async function buildGitEnv(): Promise<NodeJS.ProcessEnv> {
+  const proc = await import("process");
   const env: NodeJS.ProcessEnv = {
-    ...(proc?.env ?? {}),
+    ...(proc.env ?? {}),
     GIT_TERMINAL_PROMPT: "0",
     GCM_INTERACTIVE: "never",
   };
   if (!env.GIT_SSH_COMMAND) {
     env.GIT_SSH_COMMAND = "ssh -o BatchMode=yes";
   }
-  if (proc?.platform !== "win32") {
+  if (proc.platform !== "win32") {
     const extraPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
     const current = (env.PATH ?? "").split(":").filter(Boolean);
     for (const p of extraPaths) {
@@ -76,15 +76,15 @@ function buildGitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-function runGit(
+async function runGit(
   cwd: string,
   args: string[]
 ): Promise<{ stdout: string; stderr: string }> {
   if (!Platform.isDesktopApp) {
-    return Promise.reject(new Error("Git backup is only available on Desktop."));
+    throw new Error("Git backup is only available on Desktop.");
   }
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const { execFile } = require("child_process") as typeof import("child_process");
+  const { execFile } = await import("child_process");
+  const env = await buildGitEnv();
   return new Promise((resolve, reject) => {
     execFile(
       "git",
@@ -94,7 +94,7 @@ function runGit(
         windowsHide: true,
         timeout: GIT_TIMEOUT_MS,
         maxBuffer: GIT_MAX_BUFFER,
-        env: buildGitEnv(),
+        env,
       },
       (err, stdout, stderr) => {
         if (err) {
@@ -107,16 +107,14 @@ function runGit(
   });
 }
 
-export function ensureSafeGitignore(
+export async function ensureSafeGitignore(
   vaultBasePath: string,
   configDir = CANONICAL_CONFIG_DIR,
   ownPluginFolder = "omnisync"
-): void {
+): Promise<void> {
   if (!Platform.isDesktopApp) return;
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const fs = require("fs") as typeof import("fs");
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const path = require("path") as typeof import("path");
+  const fs = await import("fs");
+  const path = await import("path");
 
   const requiredLines = buildSafeGitignoreEntries(configDir, ownPluginFolder);
   const gitignorePath = path.join(vaultBasePath, ".gitignore");
@@ -145,7 +143,8 @@ export function ensureSafeGitignore(
 }
 
 async function ensureRepoConfigAndIdentity(vaultBasePath: string): Promise<void> {
-  if (globalThis.process?.platform === "win32") {
+  const proc = await import("process");
+  if (proc.platform === "win32") {
     // Prevent Windows 260-character path limit errors on nested plugin/conflict files
     await runGit(vaultBasePath, ["config", "core.longpaths", "true"]).catch(() => undefined);
   }
@@ -175,10 +174,8 @@ export async function runGitBackup(
     return { committed: false, pushed: false, message: "Skipped (mobile device)." };
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const fs = require("fs") as typeof import("fs");
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const path = require("path") as typeof import("path");
+  const fs = await import("fs");
+  const path = await import("path");
   const gitDir = path.join(vaultBasePath, ".git");
   if (!fs.existsSync(gitDir)) {
     return {
@@ -199,7 +196,7 @@ export async function runGitBackup(
   }
 
   await ensureRepoConfigAndIdentity(vaultBasePath);
-  ensureSafeGitignore(vaultBasePath, configDir, ownPluginFolder);
+  await ensureSafeGitignore(vaultBasePath, configDir, ownPluginFolder);
 
   // Untrack any secret files that may have been staged/committed prior to .gitignore update
   const secretsToUntrack = buildSecretPathsToUntrack(configDir, ownPluginFolder);

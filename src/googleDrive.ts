@@ -39,6 +39,12 @@ const FOLDER_MIME = "application/vnd.google-apps.folder";
 const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
 export const DEFAULT_REDIRECT_URI = "http://127.0.0.1";
 
+interface OAuthTokenResponse {
+  access_token?: string;
+  refresh_token?: string;
+  expires_in?: number | string;
+}
+
 interface DriveFileItem {
   id: string;
   name: string;
@@ -222,10 +228,13 @@ export async function exchangeGoogleAuthCode(
     throw new Error(`Google OAuth exchange failed (${res.status}): ${res.text}`);
   }
 
-  const data = res.json;
+  const data = res.json as OAuthTokenResponse;
+  if (!data || typeof data.access_token !== "string") {
+    throw new Error("Invalid Google OAuth token response.");
+  }
   return {
     accessToken: data.access_token,
-    refreshToken: data.refresh_token ?? "",
+    refreshToken: typeof data.refresh_token === "string" ? data.refresh_token : "",
     expiresAt: Date.now() + (Number(data.expires_in ?? 3600) - 60) * 1000,
   };
 }
@@ -254,15 +263,14 @@ export async function runDesktopLoopbackOAuth(
 
   const { codeVerifier, codeChallenge } = await generatePkcePair();
   const expectedState = generateOAuthState();
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const http = require("http") as typeof import("http");
+  const http = await import("http");
 
   return new Promise((resolve, reject) => {
     let settled = false;
     const sockets = new Set<import("net").Socket>();
 
     const cleanupServer = () => {
-      clearTimeout(timer);
+      window.clearTimeout(timer);
       for (const s of sockets) {
         try {
           s.destroy();
@@ -290,7 +298,8 @@ export async function runDesktopLoopbackOAuth(
     };
     activeLoopbackCancel = cancelSelf;
 
-    const server = http.createServer(async (req, res) => {
+    const server = http.createServer((req, res) => {
+      void (async () => {
       try {
         const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
         const errParam = reqUrl.searchParams.get("error");
@@ -378,6 +387,7 @@ export async function runDesktopLoopbackOAuth(
           reject(err instanceof Error ? err : new Error(String(err)));
         }
       }
+      })();
     });
 
     server.on("connection", (socket) => {
@@ -385,7 +395,7 @@ export async function runDesktopLoopbackOAuth(
       socket.on("close", () => sockets.delete(socket));
     });
 
-    const timer = setTimeout(() => {
+    const timer = window.setTimeout(() => {
       if (!settled) {
         settled = true;
         cleanupServer();
@@ -454,7 +464,7 @@ async function runWithConcurrency<T>(
 }
 
 function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+  return new Promise((r) => window.setTimeout(r, ms));
 }
 
 function parseRemoteMtime(modifiedTime?: string): number {
@@ -537,7 +547,7 @@ export class GoogleDriveSyncClient {
           throw new Error(`Failed to refresh Google token (${res?.status ?? 0}): ${text}`);
         }
 
-        const data = res.json;
+        const data = res.json as OAuthTokenResponse;
         if (!data || typeof data.access_token !== "string") {
           throw new Error(
             "Invalid OAuth token response (check Wi-Fi / captive portal connection)."
@@ -545,7 +555,7 @@ export class GoogleDriveSyncClient {
         }
 
         this.settings.googleAccessToken = data.access_token;
-        if (data.refresh_token) {
+        if (typeof data.refresh_token === "string" && data.refresh_token) {
           this.settings.googleRefreshToken = data.refresh_token;
         }
         this.settings.googleTokenExpiresAt =
@@ -622,7 +632,7 @@ export class GoogleDriveSyncClient {
       );
     }
     try {
-      const parsed = res.json ?? JSON.parse(res.text);
+      const parsed: unknown = (res.json as unknown) ?? JSON.parse(res.text);
       if (!parsed || typeof parsed !== "object") {
         throw new Error("Response JSON is not an object");
       }
@@ -1897,7 +1907,7 @@ export class GoogleDriveSyncClient {
             // Case 4: Exists on both sides
             if (local && remote) {
               const encKeyChanged =
-                Boolean(prev) && (prev!.encKeyId ?? "plain") !== currentEncKeyId;
+                Boolean(prev) && (prev.encKeyId ?? "plain") !== currentEncKeyId;
               const hasRemoteDuplicates = remote.duplicateIds.length > 0;
 
               const metaLocalSame =
@@ -1921,9 +1931,9 @@ export class GoogleDriveSyncClient {
                 remote.mtime !== prev.remoteMtime ||
                 hasRemoteDuplicates;
 
-              if (!localChanged && !remoteChanged && !encKeyChanged) {
+              if (!localChanged && !remoteChanged && !encKeyChanged && prev) {
                 nextIndex[canonicalPath] = {
-                  ...prev!,
+                  ...prev,
                   localMtime: verifiedLocal.mtime,
                 };
                 opsSinceCheckpoint++;

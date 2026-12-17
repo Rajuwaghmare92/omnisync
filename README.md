@@ -1,8 +1,8 @@
-# OmniSync for Obsidian
+# Omni GitDrive Sync for Obsidian
 
-![OmniSync — Encrypted Google Drive & Git Sync for Obsidian](docs/omnisync-showcase.jpg)
+![Omni GitDrive Sync — Encrypted Google Drive & Git Sync for Obsidian](docs/omnisync-showcase.jpg)
 
-**OmniSync** is an open-source (MIT) all-in-one sync and backup plugin for [Obsidian](https://obsidian.md). Sync notes, community plugins, themes, CSS snippets, and settings across **Windows, macOS, Linux, iOS, and Android** using your own Google Drive—with optional **AES-256-GCM End-to-End Encryption (E2EE)** and automatic **Desktop Git backup**.
+**Omni GitDrive Sync** (`omni-gitdrive-sync`) is an open-source (MIT) all-in-one sync and backup plugin for [Obsidian](https://obsidian.md). Sync notes, community plugins, themes, CSS snippets, and settings across **Windows, macOS, Linux, iOS, and Android** using your own Google Drive—with optional **AES-256-GCM End-to-End Encryption (E2EE)** and automatic **Desktop Git backup**.
 
 > **[View Minimalist Showcase Page](https://rajuwaghmare92.github.io/omnisync/)**
 
@@ -25,8 +25,8 @@
 3. Go to **Credentials → Create Credentials → OAuth client ID**, select **Desktop app**, and copy your **Client ID** and **Client Secret**.
 
 ### Step 2 — Connect on Desktop (Windows / macOS / Linux)
-1. Install **OmniSync** (via Community Plugins or **BRAT**: `https://github.com/Rajuwaghmare92/omnisync`).
-2. Open **Settings → OmniSync**, paste your **Client ID** and **Client Secret**, and click **Sign in with Google**.
+1. Install **Omni GitDrive Sync** (via Community Plugins or **BRAT**: `https://github.com/Rajuwaghmare92/omnisync`).
+2. Open **Settings → Omni GitDrive Sync**, paste your **Client ID** and **Client Secret**, and click **Sign in with Google**.
 3. *(Recommended)* Enable **End-to-end encryption (AES-256-GCM)** and enter a strong passphrase.
 4. Enable **Enable automatic Google Drive sync** and click **Sync now**.
 
@@ -37,7 +37,7 @@
 
 ### Step 4 — Enable Desktop Git Backup (Optional)
 1. Initialize Git in your vault (`git init`) and add your private GitHub/GitLab remote (`git remote add origin <url>`).
-2. In **Settings → OmniSync → Desktop Git backup**, turn on **Enable automatic Git backup** and **Auto-push to remote**.
+2. In **Settings → Omni GitDrive Sync → Desktop Git backup**, turn on **Enable automatic Git backup** and **Auto-push to remote**.
 
 ---
 

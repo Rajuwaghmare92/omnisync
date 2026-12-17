@@ -1,4 +1,4 @@
-import { FileSystemAdapter, Notice, Platform, Plugin, TFile } from "obsidian";
+import { FileSystemAdapter, Notice, Platform, Plugin, TFile, TFolder } from "obsidian";
 import { runGitBackup } from "./gitBackup";
 import {
   buildSyncScopeKey,
@@ -27,6 +27,7 @@ export default class OmniSyncPlugin extends Plugin {
 
   private isSyncing = false;
   private isBackingUp = false;
+  private syncEpoch = 0;
   private mutexChain: Promise<void> = Promise.resolve();
   private unloaded = false;
 
@@ -65,6 +66,10 @@ export default class OmniSyncPlugin extends Plugin {
     this.addSettingTab(new OmniSyncSettingTab(this.app, this));
     this.restartTimers();
 
+    this.registerDomEvent(window, "beforeunload", () => {
+      void this.flushPendingSave();
+    });
+
     if (this.settings.syncEnabled && this.settings.syncOnStartup) {
       this.startupTimeoutId = window.setTimeout(() => {
         this.startupTimeoutId = null;
@@ -86,6 +91,7 @@ export default class OmniSyncPlugin extends Plugin {
     if (this.saveDebounceId !== null) {
       window.clearTimeout(this.saveDebounceId);
       this.saveDebounceId = null;
+      this.pendingRestartTimers = false;
       void this.saveSettings();
     }
   }
@@ -116,7 +122,7 @@ export default class OmniSyncPlugin extends Plugin {
       trashFile: async (localPath: string) => {
         if (!localPath.startsWith(cfgPrefix)) {
           const abstractFile = this.app.vault.getAbstractFileByPath(localPath);
-          if (abstractFile instanceof TFile) {
+          if (abstractFile instanceof TFile || abstractFile instanceof TFolder) {
             await this.app.fileManager.trashFile(abstractFile);
             return;
           }
@@ -124,7 +130,12 @@ export default class OmniSyncPlugin extends Plugin {
         if (typeof this.app.vault.adapter.trashLocal === "function") {
           await this.app.vault.adapter.trashLocal(localPath);
         } else {
-          await this.app.vault.adapter.remove(localPath);
+          const stat = await this.app.vault.adapter.stat(localPath);
+          if (stat?.type === "folder" && typeof this.app.vault.adapter.rmdir === "function") {
+            await this.app.vault.adapter.rmdir(localPath, false);
+          } else {
+            await this.app.vault.adapter.remove(localPath);
+          }
         }
       },
     };
@@ -207,8 +218,7 @@ export default class OmniSyncPlugin extends Plugin {
   }
 
   async resetSyncState(disconnectAccount = false): Promise<void> {
-    this.syncIndexData = { scopeKey: "", files: {}, folders: {} };
-    await this.saveSyncIndex(this.syncIndexData);
+    this.syncEpoch++;
     if (disconnectAccount) {
       this.settings.googleAccessToken = "";
       this.settings.googleRefreshToken = "";
@@ -217,6 +227,10 @@ export default class OmniSyncPlugin extends Plugin {
       await this.saveSettings();
       this.restartTimers();
     }
+    await this.runExclusive(async () => {
+      this.syncIndexData = { scopeKey: "", files: {}, folders: {} };
+      await this.saveSyncIndex(this.syncIndexData);
+    });
   }
 
   async triggerCloudSync(showNotice: boolean): Promise<void> {
@@ -233,10 +247,11 @@ export default class OmniSyncPlugin extends Plugin {
     }
 
     this.isSyncing = true;
+    const epoch = this.syncEpoch;
 
     try {
       await this.runExclusive(async () => {
-        if (this.unloaded) return;
+        if (this.unloaded || epoch !== this.syncEpoch) return;
         this.setStatus("Syncing...");
         try {
           const client = new GoogleDriveSyncClient(
@@ -244,7 +259,11 @@ export default class OmniSyncPlugin extends Plugin {
             this.app.vault.getName(),
             this.syncIndexData,
             () => this.saveSettings(),
-            (idx) => this.saveSyncIndex(idx),
+            async (idx) => {
+              if (epoch === this.syncEpoch && !this.unloaded) {
+                await this.saveSyncIndex(idx);
+              }
+            },
             this.getOwnPluginFolderName(),
             this.buildVaultFileOperations()
           );
@@ -252,6 +271,7 @@ export default class OmniSyncPlugin extends Plugin {
             this.app.vault.adapter,
             this.app.vault.configDir
           );
+          if (epoch !== this.syncEpoch) return;
 
           const msg = `Synced (↑${summary.uploaded} ↓${summary.downloaded} ✕${
             summary.deletedLocal + summary.deletedRemote
@@ -389,19 +409,43 @@ export default class OmniSyncPlugin extends Plugin {
 
   async loadSyncIndex(): Promise<void> {
     const indexPath = this.getSyncIndexPath();
+    const backupPath = `${indexPath}.bak`;
+    const tryParseIndex = async (p: string): Promise<SyncIndexData | null> => {
+      if (!(await this.app.vault.adapter.exists(p))) return null;
+      const text = await this.app.vault.adapter.read(p);
+      const parsed = JSON.parse(text) as Partial<SyncIndexData>;
+      return {
+        scopeKey: parsed.scopeKey ?? "",
+        rootFolderId: parsed.rootFolderId,
+        bootstrapped: parsed.bootstrapped,
+        files: parsed.files ?? {},
+        folders: parsed.folders ?? {},
+      };
+    };
+
     try {
-      if (await this.app.vault.adapter.exists(indexPath)) {
-        const text = await this.app.vault.adapter.read(indexPath);
-        const parsed = JSON.parse(text) as Partial<SyncIndexData>;
-        this.syncIndexData = {
-          scopeKey: parsed.scopeKey ?? "",
-          files: parsed.files ?? {},
-          folders: parsed.folders ?? {},
-        };
+      const primary = await tryParseIndex(indexPath);
+      if (primary) {
+        this.syncIndexData = primary;
         return;
       }
     } catch (err) {
-      console.warn("Could not read sync-index.json, starting with fresh index:", err);
+      console.warn("Primary sync-index.json corrupted, attempting backup recovery:", err);
+      try {
+        const recovered = await tryParseIndex(backupPath);
+        if (recovered) {
+          this.syncIndexData = recovered;
+          await this.saveSyncIndex(recovered);
+          new Notice("OmniSync recovered sync-index.json from backup after an unexpected shutdown.");
+          return;
+        }
+      } catch (bakErr) {
+        console.warn("Backup sync-index.json.bak also unreadable:", bakErr);
+      }
+      new Notice(
+        "Warning: OmniSync sync-index.json was corrupted and reset. Check for conflict copies after next sync.",
+        8000
+      );
     }
 
     if (this.settings.syncIndex && Object.keys(this.settings.syncIndex).length > 0) {
@@ -423,10 +467,36 @@ export default class OmniSyncPlugin extends Plugin {
   async saveSyncIndex(data: SyncIndexData): Promise<void> {
     this.syncIndexData = data;
     const indexPath = this.getSyncIndexPath();
+    const tmpPath = `${indexPath}.tmp`;
+    const bakPath = `${indexPath}.bak`;
     const dir = indexPath.slice(0, indexPath.lastIndexOf("/"));
     if (dir && !(await this.app.vault.adapter.exists(dir))) {
-      await this.app.vault.adapter.mkdir(dir);
+      let cur = "";
+      for (const seg of dir.split("/").filter(Boolean)) {
+        cur = cur ? `${cur}/${seg}` : seg;
+        if (!(await this.app.vault.adapter.exists(cur))) {
+          await this.app.vault.adapter.mkdir(cur);
+        }
+      }
     }
-    await this.app.vault.adapter.write(indexPath, JSON.stringify(data));
+    const serialized = JSON.stringify(data);
+    const adapter = this.app.vault.adapter;
+    if (typeof adapter.rename === "function") {
+      // Write tmp -> copy/backup previous -> atomic rename tmp -> indexPath
+      await adapter.write(tmpPath, serialized);
+      if (await adapter.exists(indexPath)) {
+        try {
+          if (await adapter.exists(bakPath)) {
+            await adapter.remove(bakPath);
+          }
+          await adapter.rename(indexPath, bakPath);
+        } catch {
+          await adapter.remove(indexPath).catch(() => undefined);
+        }
+      }
+      await adapter.rename(tmpPath, indexPath);
+    } else {
+      await adapter.write(indexPath, serialized);
+    }
   }
 }

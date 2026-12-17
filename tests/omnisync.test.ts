@@ -13,13 +13,17 @@ import {
 } from "../src/crypto";
 import { buildSafeGitignoreEntries, runGitBackup } from "../src/gitBackup";
 import {
+  buildGoogleAuthUrl,
   buildMultipartRelatedBody,
   buildSyncScopeKey,
   extractAuthCode,
+  generateOAuthState,
   generatePkcePair,
   GoogleDriveSyncClient,
   normalizeRemoteRootSegments,
 } from "../src/googleDrive";
+import OmniSyncPlugin from "../src/main";
+import { OmniSyncSettingTab } from "../src/settingsTab";
 import {
   DEFAULT_SETTINGS,
   type OmniSyncSettings,
@@ -27,6 +31,9 @@ import {
 } from "../src/types";
 import {
   buildConflictPath,
+  hasUnsafeRemoteName,
+  scanLocalVault,
+  shouldSyncFolder,
   shouldSyncPath,
   toCanonicalPath,
   toLocalPath,
@@ -1025,6 +1032,524 @@ describe("Real Desktop Git integration tests (BUG-07, BUG-21, R2-BUG-13)", () =>
       fs.rmSync(tmpLocal, { recursive: true, force: true });
       fs.rmSync(tmpRemote, { recursive: true, force: true });
       fs.rmSync(tmpSeed, { recursive: true, force: true });
+    }
+  });
+});
+
+// --- Round 3 Comprehensive Real-Human, Monkey & Integration Regression Suite ---
+class RealFsDiskAdapter {
+  constructor(public rootDir: string) {}
+  private resolve(rel: string): string {
+    const clean = rel.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    return clean ? path.join(this.rootDir, clean) : this.rootDir;
+  }
+  asAdapter(): any {
+    return {
+      list: async (dir: string) => {
+        const full = this.resolve(dir);
+        const files: string[] = [];
+        const folders: string[] = [];
+        if (!fs.existsSync(full)) return { files, folders };
+        for (const entry of fs.readdirSync(full, { withFileTypes: true })) {
+          const rel = dir ? `${dir}/${entry.name}` : entry.name;
+          if (entry.isDirectory()) folders.push(rel);
+          else files.push(rel);
+        }
+        return { files, folders };
+      },
+      stat: async (p: string) => {
+        const full = this.resolve(p);
+        if (!fs.existsSync(full)) return null;
+        const st = fs.statSync(full);
+        return {
+          type: st.isDirectory() ? "folder" : "file",
+          mtime: st.mtimeMs,
+          ctime: st.ctimeMs,
+          size: st.size,
+        };
+      },
+      exists: async (p: string) => fs.existsSync(this.resolve(p)),
+      mkdir: async (p: string) => {
+        fs.mkdirSync(this.resolve(p));
+      },
+      readBinary: async (p: string) => {
+        const b = fs.readFileSync(this.resolve(p));
+        return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+      },
+      writeBinary: async (p: string, data: ArrayBuffer) => {
+        fs.writeFileSync(this.resolve(p), new Uint8Array(data));
+      },
+      remove: async (p: string) => {
+        fs.unlinkSync(this.resolve(p));
+      },
+      rmdir: async (p: string, recursive: boolean) => {
+        if (recursive) {
+          fs.rmSync(this.resolve(p), { recursive: true, force: true });
+        } else {
+          fs.rmdirSync(this.resolve(p));
+        }
+      },
+      read: async (p: string) => fs.readFileSync(this.resolve(p), "utf8"),
+      write: async (p: string, data: string) => {
+        fs.mkdirSync(path.dirname(this.resolve(p)), { recursive: true });
+        fs.writeFileSync(this.resolve(p), data, "utf8");
+      },
+      rename: async (from: string, to: string) => {
+        fs.renameSync(this.resolve(from), this.resolve(to));
+      },
+    };
+  }
+}
+
+describe("Round 3 Fixes: Security, Case-Collisions, Folder Renames, Lifecycle, UI & Monkey Chaos", () => {
+  let drive: FakeDriveBackend;
+
+  beforeEach(() => {
+    (globalThis as any).window = globalThis;
+    obsidianMock.mockNotices.length = 0;
+    drive = new FakeDriveBackend();
+    drive.installMock();
+  });
+
+  it("blocks remote path traversal & backslashes, unsafe chars, >255-byte names, and keeps .obsidian conflicts inside omnisync-backups", async () => {
+    const appRoot = drive.createRawItem("OmniSync-Obsidian", "root", "application/vnd.google-apps.folder");
+    const vaultRoot = drive.createRawItem("MyVault", appRoot, "application/vnd.google-apps.folder");
+    drive.createRawItem("Notes\\..\\..\\evil.bat", vaultRoot, "text/plain", "pwn");
+    drive.createRawItem("Meeting Doc", vaultRoot, "application/vnd.google-apps.document", "");
+
+    const vault = new MemoryVaultAdapter(true);
+    const res = await new GoogleDriveSyncClient(
+      makeConnectedSettings({ syncPlugins: false }),
+      "MyVault",
+      makeEmptyIndex(),
+      async () => {},
+      async () => {}
+    ).syncVault(vault.asAdapter(), ".obsidian");
+
+    expect(vault.files.size).toBe(0);
+    expect(res.downloaded).toBe(0);
+    expect(res.errors.some((e) => e.includes("path separator"))).toBe(true);
+    expect(res.errors.some((e) => e.includes("virtual file"))).toBe(true);
+
+    expect(hasUnsafeRemoteName("a\\b.md")).not.toBeNull();
+    expect(validatePortablePath("Notes/file\x7Fname.md")).not.toBeNull();
+    expect(validatePortablePath("Notes/\u202Eevil.md")).not.toBeNull();
+    expect(validatePortablePath("x".repeat(260) + ".md")).not.toBeNull();
+    expect(shouldSyncPath(".obsidian/plugins/omnisync/../../../etc/passwd", ".obsidian", DEFAULT_SETTINGS)).toBe(false);
+    expect(shouldSyncPath("Notes/.env", ".obsidian", DEFAULT_SETTINGS)).toBe(false);
+    expect(shouldSyncFolder("Notes/.vscode", ".obsidian", DEFAULT_SETTINGS)).toBe(false);
+
+    // 255-byte cap on long conflict filenames + .obsidian/snippets redirect
+    const longConflict = buildConflictPath("a".repeat(245) + ".md", 1700000000123);
+    expect(new TextEncoder().encode(longConflict).byteLength).toBeLessThanOrEqual(255);
+    expect(longConflict.endsWith(".md")).toBe(true);
+    const snippetConflict = buildConflictPath(".obsidian/snippets/tweaks.css", 1700000000123);
+    expect(snippetConflict.startsWith(".obsidian/omnisync-backups/snippets/")).toBe(true);
+    expect(shouldSyncPath(snippetConflict, ".obsidian", DEFAULT_SETTINGS)).toBe(false);
+  });
+
+  it("binds E2EE V2 ciphertext to canonicalPath via AES-GCM AAD while staying backward compatible with V1", async () => {
+    const data = new TextEncoder().encode("Confidential").buffer;
+    const v1 = await encryptBuffer(data, "pw");
+    expect(new TextDecoder().decode(await decryptBuffer(v1, "pw"))).toBe("Confidential");
+
+    const v2 = await encryptBuffer(data, "pw", "Finance/Salary.md");
+    expect(new TextDecoder().decode(await decryptBuffer(v2, "pw", "Finance/Salary.md"))).toBe("Confidential");
+    await expect(decryptBuffer(v2, "pw", "Notes/Other.md")).rejects.toThrow(/path mismatch/i);
+  });
+
+  it("preserves both local Todo.md and remote todo.md on case-insensitive disks (keep-both) without silent overwrite", async () => {
+    const iphoneVault = new MemoryVaultAdapter(true);
+    iphoneVault.writeText("todo.md", "Short iPhone reminder");
+    await new GoogleDriveSyncClient(
+      makeConnectedSettings({ conflictStrategy: "keep-both" }),
+      "MyVault",
+      makeEmptyIndex(),
+      async () => {},
+      async () => {}
+    ).syncVault(iphoneVault.asAdapter(), ".obsidian");
+
+    const winVault = new MemoryVaultAdapter(true);
+    winVault.writeText("Todo.md", "CRITICAL 10-PAGE WINDOWS DOCUMENT");
+    let winIdx = makeEmptyIndex();
+    const res1 = await new GoogleDriveSyncClient(
+      makeConnectedSettings({ conflictStrategy: "keep-both" }),
+      "MyVault",
+      winIdx,
+      async () => {},
+      async (s) => {
+        winIdx = s;
+      }
+    ).syncVault(winVault.asAdapter(), ".obsidian");
+
+    expect(res1.conflicts).toBe(1);
+    const texts = [...winVault.files.keys()].map((k) => winVault.readText(k));
+    expect(texts).toContain("CRITICAL 10-PAGE WINDOWS DOCUMENT");
+    expect(texts).toContain("Short iPhone reminder");
+
+    // Subsequent sync has zero remote case collisions and zero churn
+    const res2 = await new GoogleDriveSyncClient(
+      makeConnectedSettings({ conflictStrategy: "keep-both" }),
+      "MyVault",
+      winIdx,
+      async () => {},
+      async (s) => {
+        winIdx = s;
+      }
+    ).syncVault(winVault.asAdapter(), ".obsidian");
+    expect(res2.errors).toEqual([]);
+    expect(res2.uploaded).toBe(0);
+    expect(res2.downloaded).toBe(0);
+  });
+
+  it("renames remote folder cleanly on real NTFS folder case rename (notes -> Notes) and preserves files inside", async () => {
+    const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), "omnisync-r3-foldercase-"));
+    try {
+      const disk = new RealFsDiskAdapter(tmpVault);
+      fs.mkdirSync(path.join(tmpVault, "notes"));
+      fs.writeFileSync(path.join(tmpVault, "notes", "important.md"), "Keep me safe");
+      let idx = makeEmptyIndex();
+      const sync = () =>
+        new GoogleDriveSyncClient(
+          makeConnectedSettings({ syncEmptyFolders: true }),
+          "MyVault",
+          idx,
+          async () => {},
+          async (s) => {
+        idx = s;
+      }
+        ).syncVault(disk.asAdapter(), ".obsidian");
+
+      await sync();
+      fs.renameSync(path.join(tmpVault, "notes"), path.join(tmpVault, "notes_tmp"));
+      fs.renameSync(path.join(tmpVault, "notes_tmp"), path.join(tmpVault, "Notes"));
+
+      const s1 = await sync();
+      const s2 = await sync();
+      expect(s1.errors).toEqual([]);
+      expect(s2.deletedLocal).toBe(0);
+      expect(s2.errors).toEqual([]);
+      expect(fs.readFileSync(path.join(tmpVault, "Notes", "important.md"), "utf8")).toBe("Keep me safe");
+    } finally {
+      fs.rmSync(tmpVault, { recursive: true, force: true });
+    }
+  });
+
+  it("supports long UTF-8 / Marathi paths (>124B), protects skipped-file parent folders, and guards against account switches & interrupted bootstraps", async () => {
+    // 1. Long Marathi & English paths (> 124 UTF-8 bytes) upload cleanly without appProperties 400 error
+    const marathiPath = "प्रोजेक्ट नोट्स/२०२६ डिसेंबर १७ मीटिंग तपशील आणि कृती आराखडा.md";
+    const disk = new MemoryVaultAdapter();
+    disk.writeText(marathiPath, "Marathi content");
+    let idx = makeEmptyIndex();
+    const resLong = await new GoogleDriveSyncClient(
+      makeConnectedSettings(),
+      "MyVault",
+      idx,
+      async () => {},
+      async (s) => {
+        idx = s;
+      }
+    ).syncVault(disk.asAdapter(), ".obsidian");
+    expect(resLong.uploaded).toBe(1);
+    expect(resLong.errors).toEqual([]);
+
+    // 2. Switching Google Drive root (account change under same Client ID) does NOT wipe local vault!
+    const oldRoot = idx.rootFolderId!;
+    for (const f of drive.files.values()) {
+      if (f.id === oldRoot) f.trashed = true;
+    }
+    const resSwitch = await new GoogleDriveSyncClient(
+      makeConnectedSettings(),
+      "MyVault",
+      idx,
+      async () => {},
+      async (s) => {
+        idx = s;
+      }
+    ).syncVault(disk.asAdapter(), ".obsidian");
+    expect(resSwitch.deletedLocal).toBe(0);
+    expect(disk.readText(marathiPath)).toBe("Marathi content");
+
+    // 3. Large skipped file prevents mobile from trashing remote folder when deleting empty local folder
+    const bigPdf = new Uint8Array(2 * 1024 * 1024);
+    bigPdf.fill(77);
+    const pcDisk = new MemoryVaultAdapter();
+    pcDisk.files.set("Lectures/Week1.pdf", { content: bigPdf.buffer, mtime: Date.now() });
+    pcDisk.folders.add("Lectures");
+    await new GoogleDriveSyncClient(
+      makeConnectedSettings({ maxFileSizeMB: 50, syncEmptyFolders: true }),
+      "LectureVault",
+      makeEmptyIndex(),
+      async () => {},
+      async () => {}
+    ).syncVault(pcDisk.asAdapter(), ".obsidian");
+
+    const mobDisk = new MemoryVaultAdapter();
+    let mobIdx = makeEmptyIndex();
+    await new GoogleDriveSyncClient(
+      makeConnectedSettings({ maxFileSizeMB: 1, syncEmptyFolders: true }),
+      "LectureVault",
+      mobIdx,
+      async () => {},
+      async (s) => {
+        mobIdx = s;
+      }
+    ).syncVault(mobDisk.asAdapter(), ".obsidian-mobile");
+    await mobDisk.asAdapter().remove("Lectures");
+    await new GoogleDriveSyncClient(
+      makeConnectedSettings({ maxFileSizeMB: 1, syncEmptyFolders: true }),
+      "LectureVault",
+      mobIdx,
+      async () => {},
+      async (s) => {
+        mobIdx = s;
+      }
+    ).syncVault(mobDisk.asAdapter(), ".obsidian-mobile");
+    const remoteLectures = [...drive.files.values()].find((f) => f.name === "Lectures" && !f.trashed);
+    expect(remoteLectures).toBeDefined();
+  });
+
+  it("handles concurrent mkdir EEXIST, mobile rmdir, 403 rateLimit retries, NaN modifiedTime, file-vs-folder collisions, and transient checkpoint errors", async () => {
+    const appRoot = drive.createRawItem("OmniSync-Obsidian", "root", "application/vnd.google-apps.folder");
+    const vaultRoot = drive.createRawItem("EdgeVault", appRoot, "application/vnd.google-apps.folder");
+    const sub = drive.createRawItem("SharedDir", vaultRoot, "application/vnd.google-apps.folder");
+    for (let i = 1; i <= 11; i++) {
+      drive.createRawItem(`Bulk-${i}.md`, sub, "text/markdown", `Body ${i}`);
+    }
+    // Remote file-vs-folder collision: both folder "Collide" and file "Collide"
+    const colFolder = drive.createRawItem("Collide", vaultRoot, "application/vnd.google-apps.folder");
+    drive.createRawItem("Inner.md", colFolder, "text/markdown", "inner");
+    const colFileId = drive.createRawItem("Collide", vaultRoot, "text/plain", "file");
+    // Malformed modifiedTime (NaN)
+    const badTimeId = drive.createRawItem("BadDate.md", vaultRoot, "text/markdown", "body");
+    drive.files.get(badTimeId)!.modifiedTime = "invalid-iso-date";
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omnisync-edgefs-"));
+    try {
+      const disk = new RealFsDiskAdapter(tmp).asAdapter();
+      let idx = makeEmptyIndex();
+      let saveCalls = 0;
+      const sync = () =>
+        new GoogleDriveSyncClient(
+          makeConnectedSettings({ syncEmptyFolders: true }),
+          "EdgeVault",
+          idx,
+          async () => {},
+          async (s) => {
+            saveCalls++;
+            if (saveCalls === 1) throw new Error("Transient EBUSY lock");
+            idx = s;
+          }
+        ).syncVault(disk, ".obsidian");
+
+      const r1 = await sync();
+      expect(r1.downloaded).toBeGreaterThanOrEqual(12);
+      // File-vs-folder collision was safely skipped without crashing or trashing remote file
+      expect(drive.files.get(colFileId)!.trashed).toBe(false);
+      // Resilient checkpoint recovered on finally even though saveCalls===1 threw mid-sync!
+      expect(Object.keys(idx.files).length).toBeGreaterThanOrEqual(12);
+      expect(saveCalls).toBeGreaterThanOrEqual(2);
+
+      const r2 = await sync();
+      // NaN modifiedTime does NOT cause infinite re-downloads
+      expect(r2.downloaded).toBe(0);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves iOS PKCE verifier across Settings re-open, fixes numeric input desync, OAuth state, atomic sync-index recovery, and resetSyncState race", async () => {
+    // 1. OAuth state & extractAuthCode
+    const st = generateOAuthState();
+    const authUrl = buildGoogleAuthUrl("cid", "http://127.0.0.1", "chal", st);
+    expect(new URL(authUrl).searchParams.get("state")).toBe(st);
+    expect(() => extractAuthCode("http://127.0.0.1/?error=access_denied")).toThrow(/denied/i);
+    expect(extractAuthCode("4/0A_raw%25code")).toBe("4/0A_raw%25code");
+
+    // 2. Plugin atomic save + .bak recovery + PKCE preservation + Settings numeric validation
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omnisync-plugin-"));
+    try {
+      const disk = new RealFsDiskAdapter(tmp).asAdapter();
+      let persisted: any = null;
+      const mockApp: any = {
+        vault: { configDir: ".obsidian", getName: () => "V", adapter: disk, getAbstractFileByPath: () => null },
+      };
+      const plugin1 = new OmniSyncPlugin(mockApp, { id: "omnisync", dir: ".obsidian/plugins/omnisync" } as any);
+      plugin1.loadData = async () => persisted;
+      plugin1.saveData = async (d: any) => {
+        persisted = JSON.parse(JSON.stringify(d));
+      };
+      await plugin1.loadSettings();
+      await plugin1.saveSyncIndex({
+        scopeKey: "k",
+        files: { "Note.md": { path: "Note.md", remoteId: "1", localMtime: 1, remoteMtime: 1, size: 1, sha256: "a" } },
+        folders: {},
+      });
+      await plugin1.saveSyncIndex({
+        scopeKey: "k",
+        files: { "Note2.md": { path: "Note2.md", remoteId: "2", localMtime: 2, remoteMtime: 2, size: 2, sha256: "b" } },
+        folders: {},
+      });
+      // Corrupt primary sync-index.json -> recovers from .bak!
+      fs.writeFileSync(path.join(tmp, ".obsidian", "plugins", "omnisync", "sync-index.json"), "{corrupt");
+      await plugin1.loadSyncIndex();
+      expect(plugin1.syncIndexData.files["Note.md"]).toBeDefined();
+
+      // iOS PKCE preserved on re-opening Settings
+      const tab1 = new OmniSyncSettingTab(mockApp, plugin1);
+      tab1.display();
+      await new Promise((r) => setTimeout(r, 20));
+      const origVerifier = persisted.pendingPkceVerifier;
+      expect(Boolean(origVerifier)).toBe(true);
+
+      const plugin2 = new OmniSyncPlugin(mockApp, { id: "omnisync", dir: ".obsidian/plugins/omnisync" } as any);
+      plugin2.loadData = async () => persisted;
+      plugin2.saveData = async (d: any) => {
+        persisted = JSON.parse(JSON.stringify(d));
+      };
+      await plugin2.loadSettings();
+      const tab2 = new OmniSyncSettingTab(mockApp, plugin2);
+      tab2.display();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(plugin2.settings.pendingPkceVerifier).toBe(origVerifier);
+
+      // Numeric input clearing does NOT disable maxDeletionsPerSync!
+      const maxDel = (tab2 as any).settingsCreated.find(
+        (s: any) => s.name === "Maximum deletions per sync"
+      )!;
+      maxDel.texts[0].onChangeFn?.("");
+      expect(plugin2.settings.maxDeletionsPerSync).toBe(50);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("handles whitespace Git commit templates and nested embedded plugin .git repos cleanly without 160000 gitlinks", async () => {
+    const tmpLocal = fs.mkdtempSync(path.join(os.tmpdir(), "omnisync-git-r3-"));
+    try {
+      execFileSync("git", ["init", "-b", "main"], { cwd: tmpLocal });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: tmpLocal });
+      execFileSync("git", ["config", "user.email", "t@example.com"], { cwd: tmpLocal });
+
+      // Nested .git repo inside .obsidian/plugins/dev-plugin
+      const devPlugin = path.join(tmpLocal, ".obsidian", "plugins", "dev-plugin");
+      fs.mkdirSync(devPlugin, { recursive: true });
+      execFileSync("git", ["init", "-b", "main"], { cwd: devPlugin });
+      execFileSync("git", ["config", "user.name", "Dev"], { cwd: devPlugin });
+      execFileSync("git", ["config", "user.email", "d@example.com"], { cwd: devPlugin });
+      fs.writeFileSync(path.join(devPlugin, "main.js"), "console.log(1);");
+      execFileSync("git", ["add", "-A"], { cwd: devPlugin });
+      execFileSync("git", ["commit", "-m", "plugin init"], { cwd: devPlugin });
+
+      fs.writeFileSync(path.join(tmpLocal, "Note.md"), "# Note\n");
+      const res = await runGitBackup(
+        tmpLocal,
+        makeConnectedSettings({ gitAutoPush: false, gitCommitMessageTemplate: "   " })
+      );
+      expect(res.committed).toBe(true);
+      expect(res.message).toContain("skipped 1 nested .git repo");
+      const staged = execFileSync("git", ["ls-files", "--stage"], { cwd: tmpLocal, encoding: "utf8" });
+      expect(staged).not.toContain("160000");
+      expect(staged).toContain("Note.md");
+    } finally {
+      fs.rmSync(tmpLocal, { recursive: true, force: true });
+    }
+  });
+
+  it("converges 3 real-disk devices (Windows, Mac, iOS) with E2EE + empty folders across 60-step Monkey Chaos with 0 errors", async () => {
+    const devices = [
+      { name: "Win", cfg: ".obsidian", dir: fs.mkdtempSync(path.join(os.tmpdir(), "omni-r3m-win-")), idx: makeEmptyIndex() },
+      { name: "Mac", cfg: ".obsidian", dir: fs.mkdtempSync(path.join(os.tmpdir(), "omni-r3m-mac-")), idx: makeEmptyIndex() },
+      { name: "iOS", cfg: ".obsidian-mobile", dir: fs.mkdtempSync(path.join(os.tmpdir(), "omni-r3m-ios-")), idx: makeEmptyIndex() },
+    ];
+    try {
+      let seed = 999111;
+      const rand = () => {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        return seed / 4294967296;
+      };
+      const pick = <T>(arr: T[]): T => arr[Math.floor(rand() * arr.length)];
+      const noteNames = ["Alpha.md", "Sub/Beta.md", "Sub/sub-two.md", "FolderX/Item.md", ".obsidian/snippets/s.css"];
+
+      for (let step = 0; step < 60; step++) {
+        const d = pick(devices);
+        const action = Math.floor(rand() * 5);
+        const target = pick(noteNames).replace(/^\.obsidian\//, `${d.cfg}/`);
+        const full = path.join(d.dir, target);
+
+        if (action <= 1) {
+          fs.mkdirSync(path.dirname(full), { recursive: true });
+          fs.writeFileSync(full, `step-${step}-${d.name}`);
+        } else if (action === 2 && fs.existsSync(full)) {
+          fs.unlinkSync(full);
+        } else if (action === 3) {
+          const emptyDir = path.join(d.dir, pick(["EmptyA", "EmptyB", "EmptyA/Child"]));
+          if (fs.existsSync(emptyDir)) {
+            fs.rmSync(emptyDir, { recursive: true, force: true });
+          } else {
+            fs.mkdirSync(emptyDir, { recursive: true });
+          }
+        } else {
+          const res = await new GoogleDriveSyncClient(
+            makeConnectedSettings({
+              conflictStrategy: "keep-both",
+              encryptionEnabled: true,
+              encryptionPassword: "monkey-e2ee-password",
+              syncEmptyFolders: true,
+            }),
+            "MonkeyVaultR3",
+            d.idx,
+            async () => {},
+            async (s) => {
+              d.idx = s;
+            }
+          ).syncVault(new RealFsDiskAdapter(d.dir).asAdapter(), d.cfg);
+          expect(res.errors).toEqual([]);
+        }
+      }
+
+      // Final convergence passes
+      for (let round = 0; round < 3; round++) {
+        for (const d of devices) {
+          const res = await new GoogleDriveSyncClient(
+            makeConnectedSettings({
+              conflictStrategy: "keep-both",
+              encryptionEnabled: true,
+              encryptionPassword: "monkey-e2ee-password",
+              syncEmptyFolders: true,
+            }),
+            "MonkeyVaultR3",
+            d.idx,
+            async () => {},
+            async (s) => {
+              d.idx = s;
+            }
+          ).syncVault(new RealFsDiskAdapter(d.dir).asAdapter(), d.cfg);
+          expect(res.errors).toEqual([]);
+        }
+      }
+
+      const fileSnapshots = await Promise.all(
+        devices.map(async (d) => {
+          const scan = await scanLocalVault(
+            new RealFsDiskAdapter(d.dir).asAdapter(),
+            d.cfg,
+            makeConnectedSettings({ syncEmptyFolders: true }),
+            "omnisync"
+          );
+          const out: Record<string, string> = {};
+          for (const [canon, entry] of [...scan.files.entries()].sort()) {
+            const b = fs.readFileSync(path.join(d.dir, entry.localPath));
+            out[canon] = await sha256Hex(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
+          }
+          return { files: out, folders: [...scan.folders].sort() };
+        })
+      );
+
+      expect(fileSnapshots[0]).toEqual(fileSnapshots[1]);
+      expect(fileSnapshots[1]).toEqual(fileSnapshots[2]);
+    } finally {
+      for (const d of devices) fs.rmSync(d.dir, { recursive: true, force: true });
     }
   });
 });

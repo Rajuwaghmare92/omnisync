@@ -1,0 +1,378 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { decryptBuffer, encryptBuffer, isEncryptedBuffer } from "../src/crypto";
+import { GoogleDriveSyncClient } from "../src/googleDrive";
+import { DEFAULT_SETTINGS, type OmniSyncSettings, type SyncIndexData } from "../src/types";
+import * as obsidianMock from "./obsidian-mock";
+
+class PaginatedDriveMock {
+  files = new Map<
+    string,
+    {
+      id: string;
+      name: string;
+      mimeType: string;
+      parents: string[];
+      createdTime: number;
+      modifiedTime: string;
+      content: ArrayBuffer;
+      trashed: boolean;
+    }
+  >();
+  nextId = 1;
+  clock = 1_700_000_000_000;
+  pageLimit = 3; // Force multi-page nextPageToken pagination even with small test sets!
+  forceNextPatch404 = false;
+
+  install() {
+    vi.spyOn(obsidianMock, "requestUrl").mockImplementation(async (req: any): Promise<any> => {
+      const u = new URL(typeof req === "string" ? req : req.url);
+      const m = (req.method ?? "GET").toUpperCase();
+      const headers: Record<string, string> = req.headers ?? {};
+      const reply = (status: number, json: any, arrayBuffer = new ArrayBuffer(0)) => ({
+        status,
+        headers: {},
+        text: status === 204 ? "" : JSON.stringify(json),
+        json,
+        arrayBuffer,
+      });
+
+      if (u.pathname === "/upload/drive/v3/files" && m === "POST") {
+        const ct = headers["Content-Type"] ?? headers["content-type"] ?? "";
+        const boundary = ct.match(/boundary=([^\s;]+)/i)![1];
+        const bytes = new Uint8Array(req.body);
+        const latin1 = Buffer.from(bytes).toString("latin1");
+        const p1 = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n`;
+        const p2 = `\r\n--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`;
+        const end = `\r\n--${boundary}--`;
+        const meta = JSON.parse(
+          new TextDecoder().decode(
+            bytes.slice(latin1.indexOf(p1) + p1.length, latin1.indexOf(p2))
+          )
+        );
+        const media = bytes.slice(latin1.indexOf(p2) + p2.length, latin1.lastIndexOf(end)).buffer;
+        const id = `id-${this.nextId++}`;
+        this.clock += 50;
+        const modifiedTime = new Date(this.clock).toISOString();
+        this.files.set(id, {
+          id,
+          name: meta.name,
+          mimeType: meta.mimeType ?? "application/octet-stream",
+          parents: meta.parents ?? ["root"],
+          createdTime: this.clock,
+          modifiedTime,
+          content: media,
+          trashed: false,
+        });
+        return reply(200, { id, modifiedTime });
+      }
+
+      if (u.pathname.startsWith("/upload/drive/v3/files/") && m === "PATCH") {
+        if (this.forceNextPatch404) {
+          this.forceNextPatch404 = false;
+          return reply(404, { error: "notFound" });
+        }
+        const id = decodeURIComponent(u.pathname.split("/").pop()!);
+        const f = this.files.get(id);
+        if (!f || f.trashed) return reply(404, {});
+        f.content = req.body instanceof ArrayBuffer ? req.body : new Uint8Array(req.body).buffer;
+        this.clock += 50;
+        f.modifiedTime = new Date(this.clock).toISOString();
+        return reply(200, { id: f.id, modifiedTime: f.modifiedTime });
+      }
+
+      const matchId = u.pathname.match(/^\/drive\/v3\/files\/([^/]+)$/);
+      if (matchId) {
+        const id = decodeURIComponent(matchId[1]);
+        const f = this.files.get(id);
+        if (!f) return reply(404, {});
+        if (m === "PATCH") {
+          const b = JSON.parse(req.body);
+          if (typeof b.trashed === "boolean") f.trashed = b.trashed;
+          return reply(200, { id: f.id, modifiedTime: f.modifiedTime });
+        }
+        if (u.searchParams.get("alt") === "media") {
+          return reply(200, {}, f.content);
+        }
+      }
+
+      if (u.pathname === "/drive/v3/files" && m === "POST") {
+        const b = JSON.parse(req.body);
+        const id = `id-${this.nextId++}`;
+        this.clock += 50;
+        const modifiedTime = new Date(this.clock).toISOString();
+        this.files.set(id, {
+          id,
+          name: b.name,
+          mimeType: b.mimeType ?? "application/octet-stream",
+          parents: b.parents ?? ["root"],
+          createdTime: this.clock,
+          modifiedTime,
+          content: new ArrayBuffer(0),
+          trashed: false,
+        });
+        return reply(200, { id, modifiedTime });
+      }
+
+      if (u.pathname === "/drive/v3/files" && m === "GET") {
+        const q = u.searchParams.get("q") ?? "";
+        const parentMatch = q.match(/'([^']+)' in parents/);
+        const nameMatch = q.match(/name = '([^']+)'/);
+        const folderOnly = q.includes("mimeType = 'application/vnd.google-apps.folder'");
+        const offset = Number(u.searchParams.get("pageToken") ?? 0);
+
+        const matched = [...this.files.values()].filter((f) => {
+          if (f.trashed) return false;
+          if (parentMatch && !f.parents.includes(parentMatch[1])) return false;
+          if (nameMatch && f.name !== nameMatch[1]) return false;
+          if (folderOnly && f.mimeType !== "application/vnd.google-apps.folder") return false;
+          return true;
+        });
+
+        const slice = matched.slice(offset, offset + this.pageLimit);
+        const nextPageToken =
+          offset + this.pageLimit < matched.length ? String(offset + this.pageLimit) : undefined;
+
+        return reply(200, {
+          ...(nextPageToken ? { nextPageToken } : {}),
+          files: slice.map((f) => ({
+            id: f.id,
+            name: f.name,
+            mimeType: f.mimeType,
+            modifiedTime: f.modifiedTime,
+            size: String(f.content.byteLength),
+          })),
+        });
+      }
+
+      throw new Error(`Unhandled: ${m} ${u.toString()}`);
+    });
+  }
+}
+
+class SimpleAdapter {
+  files = new Map<string, { content: ArrayBuffer; mtime: number }>();
+  folders = new Set<string>();
+
+  writeText(p: string, text: string) {
+    this.files.set(p, { content: new TextEncoder().encode(text).buffer, mtime: Date.now() });
+    const parts = p.split("/");
+    parts.pop();
+    let cur = "";
+    for (const seg of parts) {
+      cur = cur ? `${cur}/${seg}` : seg;
+      this.folders.add(cur);
+    }
+  }
+
+  readText(p: string): string | undefined {
+    const f = this.files.get(p);
+    return f ? new TextDecoder().decode(f.content) : undefined;
+  }
+
+  asAdapter(): any {
+    return {
+      list: async (dir: string) => {
+        const prefix = dir ? `${dir}/` : "";
+        const files: string[] = [];
+        const folders = new Set<string>();
+        for (const k of this.files.keys()) {
+          if (!k.startsWith(prefix)) continue;
+          const rest = k.slice(prefix.length);
+          if (!rest.includes("/")) files.push(k);
+          else folders.add(prefix + rest.split("/")[0]);
+        }
+        for (const f of this.folders) {
+          if (!f.startsWith(prefix)) continue;
+          const rest = f.slice(prefix.length);
+          if (rest && !rest.includes("/")) folders.add(f);
+        }
+        return { files, folders: [...folders] };
+      },
+      stat: async (p: string) => {
+        const f = this.files.get(p);
+        if (f) return { type: "file", mtime: f.mtime, ctime: f.mtime, size: f.content.byteLength };
+        if (this.folders.has(p)) return { type: "folder", mtime: 0, ctime: 0, size: 0 };
+        return null;
+      },
+      exists: async (p: string) => this.files.has(p) || this.folders.has(p),
+      mkdir: async (p: string) => {
+        this.folders.add(p);
+      },
+      readBinary: async (p: string) => this.files.get(p)!.content,
+      writeBinary: async (p: string, d: ArrayBuffer) => {
+        this.files.set(p, { content: d, mtime: Date.now() });
+      },
+      remove: async (p: string) => {
+        this.files.delete(p);
+        this.folders.delete(p);
+      },
+      trashLocal: async (p: string) => {
+        this.files.delete(p);
+        this.folders.delete(p);
+      },
+    };
+  }
+}
+
+function makeSettings(overrides: Partial<OmniSyncSettings> = {}): OmniSyncSettings {
+  return {
+    ...DEFAULT_SETTINGS,
+    googleClientId: "cid",
+    googleClientSecret: "csec",
+    googleAccessToken: "tok",
+    googleRefreshToken: "ref",
+    googleTokenExpiresAt: Date.now() + 3600_000,
+    ...overrides,
+  };
+}
+
+describe("Additional Real-World Scale & Failure Scenarios", () => {
+  let drive: PaginatedDriveMock;
+
+  beforeEach(() => {
+    drive = new PaginatedDriveMock();
+    drive.install();
+  });
+
+  it("paginates multi-page Drive listings via nextPageToken without dropping files", async () => {
+    const win = new SimpleAdapter();
+    for (let i = 1; i <= 10; i++) {
+      win.writeText(`Note-${i}.md`, `Body ${i}`);
+    }
+    await new GoogleDriveSyncClient(
+      makeSettings(),
+      "BigVault",
+      { scopeKey: "", files: {}, folders: {} },
+      async () => {},
+      async () => {}
+    ).syncVault(win.asAdapter(), ".obsidian");
+
+    const ios = new SimpleAdapter();
+    const res = await new GoogleDriveSyncClient(
+      makeSettings(),
+      "BigVault",
+      { scopeKey: "", files: {}, folders: {} },
+      async () => {},
+      async () => {}
+    ).syncVault(ios.asAdapter(), ".obsidian");
+
+    expect(res.errors).toEqual([]);
+    expect(res.downloaded).toBe(10);
+    for (let i = 1; i <= 10; i++) {
+      expect(ios.readText(`Note-${i}.md`)).toBe(`Body ${i}`);
+    }
+  });
+
+  it("blocks mass deletions above maxDeletionsPerSync and allows them when limit is raised", async () => {
+    const win = new SimpleAdapter();
+    for (let i = 1; i <= 5; i++) win.writeText(`Doc-${i}.md`, `Text ${i}`);
+    const idx: SyncIndexData = { scopeKey: "", files: {}, folders: {} };
+
+    await new GoogleDriveSyncClient(
+      makeSettings({ maxDeletionsPerSync: 3 }),
+      "V",
+      idx,
+      async () => {},
+      async () => {}
+    ).syncVault(win.asAdapter(), ".obsidian");
+
+    // Delete all 5 files locally
+    for (let i = 1; i <= 5; i++) await win.asAdapter().remove(`Doc-${i}.md`);
+
+    const blocked = await new GoogleDriveSyncClient(
+      makeSettings({ maxDeletionsPerSync: 3 }),
+      "V",
+      idx,
+      async () => {},
+      async () => {}
+    ).syncVault(win.asAdapter(), ".obsidian");
+
+    expect(blocked.deletedRemote).toBe(0);
+    expect(blocked.errors.some((e) => e.includes("Safety guard: blocked 5 remote deletions"))).toBe(true);
+
+    // Raise limit to 10 -> deletions succeed cleanly
+    const allowed = await new GoogleDriveSyncClient(
+      makeSettings({ maxDeletionsPerSync: 10 }),
+      "V",
+      idx,
+      async () => {},
+      async () => {}
+    ).syncVault(win.asAdapter(), ".obsidian");
+
+    expect(allowed.errors).toEqual([]);
+    expect(allowed.deletedRemote).toBe(5);
+  });
+
+  it("recovers cleanly when a remote file was deleted externally on Drive (404 on PATCH) and verifies testConnection()", async () => {
+    const win = new SimpleAdapter();
+    win.writeText("Note.md", "v1");
+    const idx: SyncIndexData = { scopeKey: "", files: {}, folders: {} };
+    const client = new GoogleDriveSyncClient(
+      makeSettings(),
+      "V",
+      idx,
+      async () => {},
+      async () => {}
+    );
+    expect(await client.testConnection()).toBe(true);
+    await client.syncVault(win.asAdapter(), ".obsidian");
+
+    // Edit locally, but simulate 404 on PATCH (user deleted file in Google Drive web UI)
+    win.writeText("Note.md", "v2 recreated");
+    drive.forceNextPatch404 = true;
+    const res = await client.syncVault(win.asAdapter(), ".obsidian");
+    expect(res.errors).toEqual([]);
+    expect(res.uploaded).toBe(1);
+  });
+
+  it("handles E2EE password rotation across 2 devices and rejects truncated ciphertext safely", async () => {
+    const buf = new TextEncoder().encode("Secret").buffer;
+    const enc = await encryptBuffer(buf, "pw1");
+    expect(isEncryptedBuffer(enc)).toBe(true);
+    // Truncated ciphertext (< 52 bytes or corrupted tag) must throw
+    await expect(decryptBuffer(enc.slice(0, enc.byteLength - 4), "pw1")).rejects.toThrow();
+
+    const win = new SimpleAdapter();
+    win.writeText("Key.md", "Rotated secret");
+    const winIdx: SyncIndexData = { scopeKey: "", files: {}, folders: {} };
+
+    await new GoogleDriveSyncClient(
+      makeSettings({ encryptionEnabled: true, encryptionPassword: "pw1" }),
+      "V",
+      winIdx,
+      async () => {},
+      async () => {}
+    ).syncVault(win.asAdapter(), ".obsidian");
+
+    // Rotate password to pw2 on Windows
+    const rotRes = await new GoogleDriveSyncClient(
+      makeSettings({ encryptionEnabled: true, encryptionPassword: "pw2" }),
+      "V",
+      winIdx,
+      async () => {},
+      async () => {}
+    ).syncVault(win.asAdapter(), ".obsidian");
+    expect(rotRes.uploaded).toBe(1);
+
+    // iPhone with old pw1 gets clear error, then succeeds with pw2
+    const ios = new SimpleAdapter();
+    const failIos = await new GoogleDriveSyncClient(
+      makeSettings({ encryptionEnabled: true, encryptionPassword: "pw1" }),
+      "V",
+      { scopeKey: "", files: {}, folders: {} },
+      async () => {},
+      async () => {}
+    ).syncVault(ios.asAdapter(), ".obsidian");
+    expect(failIos.errors.some((e) => e.includes("wrong encryption password"))).toBe(true);
+
+    const okIos = await new GoogleDriveSyncClient(
+      makeSettings({ encryptionEnabled: true, encryptionPassword: "pw2" }),
+      "V",
+      { scopeKey: "", files: {}, folders: {} },
+      async () => {},
+      async () => {}
+    ).syncVault(ios.asAdapter(), ".obsidian");
+    expect(okIos.errors).toEqual([]);
+    expect(ios.readText("Key.md")).toBe("Rotated secret");
+  });
+});

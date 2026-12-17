@@ -14,7 +14,31 @@ const IGNORED_SEGMENTS = new Set([
 
 const WINDOWS_RESERVED_BASENAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 // eslint-disable-next-line no-control-regex
-const ILLEGAL_CROSS_OS_CHARS = /[\x00-\x1f<>:"|?*]/;
+const ILLEGAL_CROSS_OS_CHARS = /[\x00-\x1f\x7f<>:"\\|?*\u202a-\u202e\u2066-\u2069]/;
+const MAX_SEGMENT_UTF8_BYTES = 255;
+const UTF8_ENCODER = new TextEncoder();
+
+export function hasUnsafeRemoteName(rawName: string): string | null {
+  if (!rawName || rawName === "." || rawName === "..") {
+    return `Invalid item name "${rawName}"`;
+  }
+  if (rawName.includes("/") || rawName.includes("\\")) {
+    return `Remote name contains path separator (/ or \\): "${rawName}"`;
+  }
+  if (ILLEGAL_CROSS_OS_CHARS.test(rawName)) {
+    return `Contains cross-platform reserved character in "${rawName}"`;
+  }
+  if (rawName.endsWith(" ") || rawName.endsWith(".")) {
+    return `Name "${rawName}" ends with a trailing space or period`;
+  }
+  if (WINDOWS_RESERVED_BASENAMES.test(rawName)) {
+    return `Name "${rawName}" is a reserved Windows device name`;
+  }
+  if (UTF8_ENCODER.encode(rawName).byteLength > MAX_SEGMENT_UTF8_BYTES) {
+    return `Name "${rawName}" exceeds ${MAX_SEGMENT_UTF8_BYTES}-byte OS limit`;
+  }
+  return null;
+}
 
 export type ConfigSyncToggles = Pick<
   OmniSyncSettings,
@@ -75,7 +99,7 @@ export function validatePortablePath(canonicalPath: string): string | null {
       return `Invalid path segment "${seg}"`;
     }
     if (ILLEGAL_CROSS_OS_CHARS.test(seg)) {
-      return `Contains cross-platform reserved character (< > : " | ? * or control char) in "${seg}"`;
+      return `Contains cross-platform reserved character (< > : " \\ | ? * or control char) in "${seg}"`;
     }
     if (seg.endsWith(" ") || seg.endsWith(".")) {
       return `Segment "${seg}" ends with a trailing space or period (unsupported on Windows/Android)`;
@@ -83,13 +107,29 @@ export function validatePortablePath(canonicalPath: string): string | null {
     if (WINDOWS_RESERVED_BASENAMES.test(seg)) {
       return `Segment "${seg}" is a reserved Windows device name`;
     }
+    if (UTF8_ENCODER.encode(seg).byteLength > MAX_SEGMENT_UTF8_BYTES) {
+      return `Segment "${seg}" exceeds ${MAX_SEGMENT_UTF8_BYTES}-byte filename limit`;
+    }
   }
   return null;
 }
 
+function truncateUtf8ByCodePoints(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  let out = "";
+  let used = 0;
+  for (const ch of text) {
+    const len = UTF8_ENCODER.encode(ch).byteLength;
+    if (used + len > maxBytes) break;
+    out += ch;
+    used += len;
+  }
+  return out.replace(/[ .]+$/, "") || "file";
+}
+
 /**
  * Builds a cross-platform safe conflict path that preserves file extensions (`.md`, `.canvas`, etc.)
- * so conflicted notes remain visible in Obsidian's File Explorer on Desktop and Mobile.
+ * and caps the resulting filename within 255 UTF-8 bytes so OS `ENAMETOOLONG` never occurs.
  */
 export function buildConflictPath(
   canonicalPath: string,
@@ -101,27 +141,34 @@ export function buildConflictPath(
   const ms = iso.slice(20, 23);
   const suffix =
     collisionCounter > 0 ? `${baseStamp}-${ms}-${collisionCounter}` : `${baseStamp}-${ms}`;
+  const tag = ` (conflict ${suffix})`;
 
-  // Top-level .obsidian/*.json conflict backups go to .obsidian/omnisync-backups/ to avoid polluting config
-  if (
-    canonicalPath.startsWith(`${CANONICAL_CONFIG_DIR}/`) &&
-    !canonicalPath.slice(CANONICAL_CONFIG_DIR.length + 1).includes("/")
-  ) {
-    const base = canonicalPath.slice(CANONICAL_CONFIG_DIR.length + 1);
-    const dot = base.lastIndexOf(".");
-    const name = dot > 0 ? base.slice(0, dot) : base;
-    const ext = dot > 0 ? base.slice(dot) : "";
-    return `${CANONICAL_CONFIG_DIR}/omnisync-backups/${name} (conflict ${suffix})${ext}`;
+  const formatLeaf = (fileName: string): string => {
+    const dotIdx = fileName.lastIndexOf(".");
+    const baseName = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName;
+    const ext = dotIdx > 0 ? fileName.slice(dotIdx) : "";
+    const overhead = UTF8_ENCODER.encode(tag + ext).byteLength;
+    const maxBaseBytes = Math.max(8, MAX_SEGMENT_UTF8_BYTES - overhead);
+    const safeBase =
+      UTF8_ENCODER.encode(baseName).byteLength > maxBaseBytes
+        ? truncateUtf8ByCodePoints(baseName, maxBaseBytes)
+        : baseName;
+    return `${safeBase}${tag}${ext}`;
+  };
+
+  // Any .obsidian/* conflict backup goes inside .obsidian/omnisync-backups/ so plugins/snippets/settings never pollute
+  if (canonicalPath.startsWith(`${CANONICAL_CONFIG_DIR}/`)) {
+    const sub = canonicalPath.slice(CANONICAL_CONFIG_DIR.length + 1);
+    const lastSlash = sub.lastIndexOf("/");
+    const subDir = lastSlash >= 0 ? sub.slice(0, lastSlash + 1) : "";
+    const subFile = lastSlash >= 0 ? sub.slice(lastSlash + 1) : sub;
+    return `${CANONICAL_CONFIG_DIR}/omnisync-backups/${subDir}${formatLeaf(subFile)}`;
   }
 
   const lastSlash = canonicalPath.lastIndexOf("/");
   const dir = lastSlash >= 0 ? canonicalPath.slice(0, lastSlash + 1) : "";
   const fileName = lastSlash >= 0 ? canonicalPath.slice(lastSlash + 1) : canonicalPath;
-  const dotIdx = fileName.lastIndexOf(".");
-  if (dotIdx > 0) {
-    return `${dir}${fileName.slice(0, dotIdx)} (conflict ${suffix})${fileName.slice(dotIdx)}`;
-  }
-  return `${dir}${fileName} (conflict ${suffix})`;
+  return `${dir}${formatLeaf(fileName)}`;
 }
 
 /**
@@ -138,7 +185,7 @@ export function shouldSyncPath(
 
   const segments = canonical.split("/");
   for (const seg of segments) {
-    if (IGNORED_SEGMENTS.has(seg)) return false;
+    if (!seg || seg === "." || seg === ".." || IGNORED_SEGMENTS.has(seg)) return false;
   }
 
   const cfgPrefix = `${CANONICAL_CONFIG_DIR}/`;
@@ -178,9 +225,9 @@ export function shouldSyncPath(
     return false;
   }
 
-  // Reject any other hidden dot-folder or dot-file at vault root (e.g., .vscode, .obsidian-other, .gitignore)
-  if (canonical.startsWith(".")) {
-    return false;
+  // Reject any hidden dot-folder or dot-file outside .obsidian (e.g., .vscode, .env, Notes/.hidden)
+  for (const seg of segments) {
+    if (seg.startsWith(".")) return false;
   }
 
   return true;
@@ -225,7 +272,7 @@ export async function scanLocalVault(
       const leafSegment = dir && rawFilePath.startsWith(dir + "/")
         ? rawFilePath.slice(dir.length + 1)
         : rawFilePath;
-      if (leafSegment.includes("\\") && rawFilePath.includes("/")) {
+      if (leafSegment.includes("\\")) {
         collisions.push(`Skipped non-portable filename with backslash: ${rawFilePath}`);
         continue;
       }

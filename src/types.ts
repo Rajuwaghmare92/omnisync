@@ -11,6 +11,10 @@ export interface SyncFileRecord {
 
 export interface SyncIndexData {
   scopeKey: string;
+  /** Remote Drive folder ID of the synced vault root (detects account/root changes even under same Client ID) */
+  rootFolderId?: string;
+  /** True only after initial vault bootstrap finishes without skipping/clobbering config files */
+  bootstrapped?: boolean;
   files: Record<string, SyncFileRecord>;
   folders: Record<string, string>; // canonical folder path -> remote folder ID
 }
@@ -53,6 +57,8 @@ export interface OmniSyncSettings {
   lastSyncTime: number;
   /** Persisted across iOS background restarts during Safari + 2FA app-switching */
   pendingPkceVerifier?: string;
+  /** Paired S256 challenge for pendingPkceVerifier */
+  pendingPkceChallenge?: string;
   /** @deprecated Migrated to sync-index.json to avoid data.json write thrashing */
   syncIndex?: Record<string, SyncFileRecord>;
 }

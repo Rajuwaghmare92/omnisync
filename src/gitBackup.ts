@@ -2,7 +2,7 @@ import { Platform } from "obsidian";
 import type { OmniSyncSettings } from "./types";
 import { CANONICAL_CONFIG_DIR, normalizePathNFC } from "./vaultScanner";
 
-const GIT_TIMEOUT_MS = 60_000;
+const GIT_TIMEOUT_MS = 300_000; // 5 minutes for large initial pushes on slow connections
 const GIT_MAX_BUFFER = 32 * 1024 * 1024; // 32 MB
 
 export function buildSafeGitignoreEntries(
@@ -214,25 +214,58 @@ export async function runGitBackup(
 
   const status = await runGit(vaultBasePath, ["status", "--porcelain"]);
   let committed = false;
+  let skippedEmbeddedRepos = 0;
 
   if (status.stdout) {
     await runGit(vaultBasePath, ["add", "-A"]);
 
-    const postAddStatus = await runGit(vaultBasePath, ["status", "--porcelain"]);
+    // Prevent broken 160000 gitlinks when community plugins/folders contain nested .git directories without .gitmodules
+    const gitmodulesPath = path.join(vaultBasePath, ".gitmodules");
+    const gitmodulesText = fs.existsSync(gitmodulesPath)
+      ? fs.readFileSync(gitmodulesPath, "utf8")
+      : "";
+    const cachedRaw = await runGit(vaultBasePath, ["diff", "--cached", "--raw", "-z"]).catch(
+      () => ({ stdout: "", stderr: "" })
+    );
+    if (cachedRaw.stdout) {
+      const tokens = cachedRaw.stdout.split("\0").filter(Boolean);
+      for (let i = 0; i + 1 < tokens.length; i += 2) {
+        const meta = tokens[i];
+        const stagedPath = tokens[i + 1];
+        if (
+          meta.includes(" 160000 ") &&
+          stagedPath &&
+          !gitmodulesText.includes(stagedPath)
+        ) {
+          await runGit(vaultBasePath, ["reset", "-q", "HEAD", "--", stagedPath]).catch(
+            () => undefined
+          );
+          skippedEmbeddedRepos++;
+        }
+      }
+    }
+
+    const postAddStatus = await runGit(vaultBasePath, ["status", "--porcelain", "--untracked-files=no"]);
     if (postAddStatus.stdout) {
       const now = new Date().toISOString().replace("T", " ").slice(0, 19);
       const template = settings.gitCommitMessageTemplate || "OmniSync backup: {{date}}";
-      const commitMsg = template.replace(/\{\{date\}\}/g, now);
+      const commitMsg =
+        template.replace(/\{\{date\}\}/g, now).trim() || `OmniSync backup: ${now}`;
       await runGit(vaultBasePath, ["commit", "-m", commitMsg]);
       committed = true;
     }
   }
 
+  const embeddedNote =
+    skippedEmbeddedRepos > 0
+      ? ` (skipped ${skippedEmbeddedRepos} nested .git repo(s))`
+      : "";
+
   if (!settings.gitAutoPush) {
     return {
       committed,
       pushed: false,
-      message: committed ? "Committed locally." : "No changes to back up.",
+      message: (committed ? "Committed locally." : "No changes to back up.") + embeddedNote,
     };
   }
 
@@ -299,13 +332,19 @@ export async function runGitBackup(
       };
     }
 
-    await runGit(vaultBasePath, ["push"]);
+    try {
+      await runGit(vaultBasePath, ["push"]);
+    } catch (pushErr) {
+      const prefix = committed ? "Committed locally, but Git push failed: " : "Git push failed: ";
+      throw new Error(prefix + (pushErr instanceof Error ? pushErr.message : String(pushErr)));
+    }
     return {
       committed,
       pushed: true,
-      message: committed
-        ? "Committed and pushed to Git remote."
-        : "Pushed pending commits to Git remote.",
+      message:
+        (committed
+          ? "Committed and pushed to Git remote."
+          : "Pushed pending commits to Git remote.") + embeddedNote,
     };
   }
 

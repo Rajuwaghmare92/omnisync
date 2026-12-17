@@ -71,14 +71,33 @@ export class OmniSyncSettingTab extends PluginSettingTab {
     const pkce = await generatePkcePair();
     this.precomputedPkceChallenge = pkce.codeChallenge;
     this.plugin.settings.pendingPkceVerifier = pkce.codeVerifier;
+    this.plugin.settings.pendingPkceChallenge = pkce.codeChallenge;
     await this.plugin.saveSettings();
+  }
+
+  private bindValidatedBlur(
+    text: TextComponent,
+    normalizeAndGetValue: (raw: string) => string
+  ): void {
+    text.inputEl.addEventListener("blur", () => {
+      const normalized = normalizeAndGetValue(text.inputEl.value);
+      text.setValue(normalized);
+      void this.plugin.flushPendingSave();
+    });
   }
 
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
+    this.authCodeInput = "";
+    this.importBundleInput = "";
 
-    if (!this.precomputedPkceChallenge) {
+    if (
+      this.plugin.settings.pendingPkceVerifier &&
+      this.plugin.settings.pendingPkceChallenge
+    ) {
+      this.precomputedPkceChallenge = this.plugin.settings.pendingPkceChallenge;
+    } else if (!this.precomputedPkceChallenge) {
       void this.preparePkceReady();
     }
 
@@ -140,8 +159,14 @@ export class OmniSyncSettingTab extends PluginSettingTab {
               root: this.plugin.settings.remoteRootFolderName,
               e2ee: this.plugin.settings.encryptionEnabled,
             });
-            await navigator.clipboard.writeText(bundle);
-            new Notice("Setup bundle copied! Paste it into 'Import setup bundle' on your iPhone/other device.");
+            try {
+              await navigator.clipboard.writeText(bundle);
+              new Notice("Setup bundle copied! Paste it into 'Import setup bundle' on your iPhone/other device.");
+            } catch (err) {
+              new Notice(
+                `Could not access clipboard: ${err instanceof Error ? err.message : String(err)}`
+              );
+            }
           })
         );
     }
@@ -163,9 +188,12 @@ export class OmniSyncSettingTab extends PluginSettingTab {
       .setName("Import setup bundle (fast iOS / mobile setup)")
       .setDesc("Paste an OMNISYNC1:... setup bundle copied from your connected Windows/Mac desktop.")
       .addText((text) =>
-        text.setPlaceholder("OMNISYNC1:...").onChange((val) => {
-          this.importBundleInput = val.trim();
-        })
+        text
+          .setPlaceholder("OMNISYNC1:...")
+          .setValue(this.importBundleInput)
+          .onChange((val) => {
+            this.importBundleInput = val.trim();
+          })
       )
       .addButton((btn) =>
         btn.setButtonText("Import").onClick(async () => {
@@ -304,8 +332,14 @@ export class OmniSyncSettingTab extends PluginSettingTab {
             DEFAULT_REDIRECT_URI,
             this.precomputedPkceChallenge || undefined
           );
-          await navigator.clipboard.writeText(url);
-          new Notice("Sign-in URL copied! Open Safari and paste it into the address bar.");
+          try {
+            await navigator.clipboard.writeText(url);
+            new Notice("Sign-in URL copied! Open Safari and paste it into the address bar.");
+          } catch (err) {
+            new Notice(
+              `Could not copy sign-in URL: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
         })
       );
 
@@ -313,9 +347,12 @@ export class OmniSyncSettingTab extends PluginSettingTab {
       .setName("Redirect URL or authorization code")
       .setDesc("Paste the full http://127.0.0.1/?code=... URL or the code itself.")
       .addText((text) =>
-        text.setPlaceholder("http://127.0.0.1/?code=4/0A...").onChange((val) => {
-          this.authCodeInput = val.trim();
-        })
+        text
+          .setPlaceholder("http://127.0.0.1/?code=4/0A...")
+          .setValue(this.authCodeInput)
+          .onChange((val) => {
+            this.authCodeInput = val.trim();
+          })
       )
       .addButton((btn) =>
         btn.setButtonText("Connect").onClick(async () => {
@@ -339,6 +376,7 @@ export class OmniSyncSettingTab extends PluginSettingTab {
             }
             this.plugin.settings.googleTokenExpiresAt = tokens.expiresAt;
             this.plugin.settings.pendingPkceVerifier = "";
+            this.plugin.settings.pendingPkceChallenge = "";
             this.precomputedPkceChallenge = "";
             this.authCodeInput = "";
             await this.plugin.saveSettings();
@@ -356,12 +394,19 @@ export class OmniSyncSettingTab extends PluginSettingTab {
       .setName("Remote root folder name")
       .setDesc("Folder path in Google Drive to store synced vaults (nested paths like Backups/Obsidian are supported).")
       .addText((text) => {
-        this.bindBlurFlush(text);
+        this.bindValidatedBlur(text, (raw) => {
+          const clean = raw.trim() || "OmniSync-Obsidian";
+          this.plugin.settings.remoteRootFolderName = clean;
+          return clean;
+        });
         text
           .setValue(this.plugin.settings.remoteRootFolderName)
           .onChange((val) => {
-            this.plugin.settings.remoteRootFolderName = val.trim() || "OmniSync-Obsidian";
-            this.plugin.saveSettingsDebounced();
+            const clean = val.trim();
+            if (clean) {
+              this.plugin.settings.remoteRootFolderName = clean;
+              this.plugin.saveSettingsDebounced();
+            }
           });
       });
 
@@ -369,13 +414,23 @@ export class OmniSyncSettingTab extends PluginSettingTab {
       .setName("Auto-sync interval (minutes)")
       .setDesc("Whole minutes between automatic syncs (minimum 1, or 0 to disable).")
       .addText((text) => {
-        this.bindBlurFlush(text);
+        this.bindValidatedBlur(text, (raw) => {
+          const trimmed = raw.trim();
+          if (!trimmed) return String(this.plugin.settings.syncIntervalMinutes);
+          const parsed = Number(trimmed);
+          const safe =
+            !Number.isFinite(parsed) || parsed <= 0 ? 0 : Math.max(1, Math.round(parsed));
+          this.plugin.settings.syncIntervalMinutes = safe;
+          return String(safe);
+        });
         text
           .setValue(String(this.plugin.settings.syncIntervalMinutes))
           .onChange((val) => {
-            const parsed = Number(val);
-            const safe =
-              !Number.isFinite(parsed) || parsed <= 0 ? 0 : Math.max(1, Math.round(parsed));
+            const trimmed = val.trim();
+            if (!trimmed) return;
+            const parsed = Number(trimmed);
+            if (!Number.isFinite(parsed) || parsed < 0) return;
+            const safe = parsed === 0 ? 0 : Math.max(1, Math.round(parsed));
             this.plugin.settings.syncIntervalMinutes = safe;
             this.plugin.saveSettingsDebounced(500, true);
           });
@@ -397,15 +452,26 @@ export class OmniSyncSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Maximum file size (MB)")
-      .setDesc("Skip individual attachments larger than this limit to prevent mobile memory crashes.")
+      .setDesc("Skip individual attachments larger than this limit to prevent mobile memory crashes (1–500 MB).")
       .addText((text) => {
-        this.bindBlurFlush(text);
+        this.bindValidatedBlur(text, (raw) => {
+          const trimmed = raw.trim();
+          const parsed = Number(trimmed);
+          const safe =
+            !trimmed || !Number.isFinite(parsed) || parsed < 1
+              ? this.plugin.settings.maxFileSizeMB || 50
+              : Math.min(500, Math.round(parsed));
+          this.plugin.settings.maxFileSizeMB = safe;
+          return String(safe);
+        });
         text
           .setValue(String(this.plugin.settings.maxFileSizeMB))
           .onChange((val) => {
-            const parsed = Number(val);
-            this.plugin.settings.maxFileSizeMB =
-              !Number.isFinite(parsed) || parsed < 1 ? 50 : Math.min(500, Math.round(parsed));
+            const trimmed = val.trim();
+            if (!trimmed) return;
+            const parsed = Number(trimmed);
+            if (!Number.isFinite(parsed) || parsed < 1) return;
+            this.plugin.settings.maxFileSizeMB = Math.min(500, Math.round(parsed));
             this.plugin.saveSettingsDebounced();
           });
       });
@@ -414,13 +480,24 @@ export class OmniSyncSettingTab extends PluginSettingTab {
       .setName("Maximum deletions per sync")
       .setDesc("Safety limit blocking accidental mass-deletions in a single sync (set 0 for unlimited).")
       .addText((text) => {
-        this.bindBlurFlush(text);
+        this.bindValidatedBlur(text, (raw) => {
+          const trimmed = raw.trim();
+          const parsed = Number(trimmed);
+          const safe =
+            !trimmed || !Number.isFinite(parsed) || parsed < 0
+              ? this.plugin.settings.maxDeletionsPerSync ?? 50
+              : Math.round(parsed);
+          this.plugin.settings.maxDeletionsPerSync = safe;
+          return String(safe);
+        });
         text
           .setValue(String(this.plugin.settings.maxDeletionsPerSync))
           .onChange((val) => {
-            const parsed = Number(val);
-            this.plugin.settings.maxDeletionsPerSync =
-              !Number.isFinite(parsed) || parsed < 0 ? 50 : Math.round(parsed);
+            const trimmed = val.trim();
+            if (!trimmed) return;
+            const parsed = Number(trimmed);
+            if (!Number.isFinite(parsed) || parsed < 0) return;
+            this.plugin.settings.maxDeletionsPerSync = Math.round(parsed);
             this.plugin.saveSettingsDebounced();
           });
       });
@@ -533,13 +610,23 @@ export class OmniSyncSettingTab extends PluginSettingTab {
         .setName("Auto-backup interval (minutes)")
         .setDesc("Whole minutes between automatic Git commits (minimum 1, or 0 to disable).")
         .addText((text) => {
-          this.bindBlurFlush(text);
+          this.bindValidatedBlur(text, (raw) => {
+            const trimmed = raw.trim();
+            if (!trimmed) return String(this.plugin.settings.gitAutoCommitIntervalMinutes);
+            const parsed = Number(trimmed);
+            const safe =
+              !Number.isFinite(parsed) || parsed <= 0 ? 0 : Math.max(1, Math.round(parsed));
+            this.plugin.settings.gitAutoCommitIntervalMinutes = safe;
+            return String(safe);
+          });
           text
             .setValue(String(this.plugin.settings.gitAutoCommitIntervalMinutes))
             .onChange((val) => {
-              const parsed = Number(val);
-              const safe =
-                !Number.isFinite(parsed) || parsed <= 0 ? 0 : Math.max(1, Math.round(parsed));
+              const trimmed = val.trim();
+              if (!trimmed) return;
+              const parsed = Number(trimmed);
+              if (!Number.isFinite(parsed) || parsed < 0) return;
+              const safe = parsed === 0 ? 0 : Math.max(1, Math.round(parsed));
               this.plugin.settings.gitAutoCommitIntervalMinutes = safe;
               this.plugin.saveSettingsDebounced(500, true);
             });

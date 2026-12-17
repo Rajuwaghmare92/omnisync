@@ -12,12 +12,20 @@
  */
 
 const MAGIC_V1 = new Uint8Array([0x00, 0x89, 0x4f, 0x4d, 0x4e, 0x49, 0x01, 0x00]);
+const MAGIC_V2 = new Uint8Array([0x00, 0x89, 0x4f, 0x4d, 0x4e, 0x49, 0x02, 0x00]);
 const SALT_LEN = 16;
 const IV_LEN = 12;
 const GCM_TAG_LEN = 16;
 const HEADER_LEN = MAGIC_V1.length + SALT_LEN + IV_LEN;
 export const E2EE_OVERHEAD_BYTES = HEADER_LEN + GCM_TAG_LEN; // 52 bytes
 const PBKDF2_ITERATIONS = 100_000;
+
+function matchesMagic(header: Uint8Array, magic: Uint8Array): boolean {
+  for (let i = 0; i < magic.length; i++) {
+    if (header[i] !== magic[i]) return false;
+  }
+  return true;
+}
 
 function normalizePassword(password: string): string {
   return (password ?? "").trim();
@@ -49,15 +57,13 @@ async function deriveKey(normalizedPassword: string, salt: Uint8Array): Promise<
 export function isEncryptedBuffer(data: ArrayBuffer): boolean {
   if (data.byteLength < E2EE_OVERHEAD_BYTES) return false;
   const header = new Uint8Array(data, 0, MAGIC_V1.length);
-  for (let i = 0; i < MAGIC_V1.length; i++) {
-    if (header[i] !== MAGIC_V1[i]) return false;
-  }
-  return true;
+  return matchesMagic(header, MAGIC_V1) || matchesMagic(header, MAGIC_V2);
 }
 
 export async function encryptBuffer(
   plaintext: ArrayBuffer,
-  password: string
+  password: string,
+  aadPath?: string
 ): Promise<ArrayBuffer> {
   const cleanPw = normalizePassword(password);
   if (!cleanPw) {
@@ -66,26 +72,34 @@ export async function encryptBuffer(
   const salt = crypto.getRandomValues(new Uint8Array(SALT_LEN));
   const iv = crypto.getRandomValues(new Uint8Array(IV_LEN));
   const key = await deriveKey(cleanPw, salt);
+  const useV2 = Boolean(aadPath);
+  const magic = useV2 ? MAGIC_V2 : MAGIC_V1;
+  const additionalData = useV2 ? new TextEncoder().encode(aadPath) : undefined;
 
   const ciphertext = new Uint8Array(
     await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv: iv as BufferSource },
+      {
+        name: "AES-GCM",
+        iv: iv as BufferSource,
+        ...(additionalData ? { additionalData: additionalData as BufferSource } : {}),
+      },
       key,
       plaintext
     )
   );
 
   const out = new Uint8Array(HEADER_LEN + ciphertext.byteLength);
-  out.set(MAGIC_V1, 0);
-  out.set(salt, MAGIC_V1.length);
-  out.set(iv, MAGIC_V1.length + SALT_LEN);
+  out.set(magic, 0);
+  out.set(salt, magic.length);
+  out.set(iv, magic.length + SALT_LEN);
   out.set(ciphertext, HEADER_LEN);
   return out.buffer;
 }
 
 export async function decryptBuffer(
   encrypted: ArrayBuffer,
-  password: string
+  password: string,
+  expectedAadPath?: string
 ): Promise<ArrayBuffer> {
   const cleanPw = normalizePassword(password);
   if (!cleanPw) {
@@ -96,20 +110,34 @@ export async function decryptBuffer(
   }
   // Use zero-copy subarray views to avoid tripling peak memory on mobile WebViews
   const bytes = new Uint8Array(encrypted);
+  const header = bytes.subarray(0, MAGIC_V1.length);
+  const isV2 = matchesMagic(header, MAGIC_V2);
+  if (isV2 && !expectedAadPath) {
+    throw new Error(
+      "E2EE decryption failed: missing canonical path binding for V2 ciphertext."
+    );
+  }
   const salt = bytes.subarray(MAGIC_V1.length, MAGIC_V1.length + SALT_LEN);
   const iv = bytes.subarray(MAGIC_V1.length + SALT_LEN, HEADER_LEN);
   const ciphertext = bytes.subarray(HEADER_LEN);
+  const additionalData = isV2 ? new TextEncoder().encode(expectedAadPath) : undefined;
 
   const key = await deriveKey(cleanPw, salt);
   try {
     return await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: iv as BufferSource },
+      {
+        name: "AES-GCM",
+        iv: iv as BufferSource,
+        ...(additionalData ? { additionalData: additionalData as BufferSource } : {}),
+      },
       key,
       ciphertext as BufferSource
     );
   } catch {
     throw new Error(
-      "E2EE decryption failed: wrong encryption password or corrupted remote file."
+      isV2
+        ? "E2EE decryption failed: wrong encryption password, path mismatch, or corrupted remote file."
+        : "E2EE decryption failed: wrong encryption password or corrupted remote file."
     );
   }
 }

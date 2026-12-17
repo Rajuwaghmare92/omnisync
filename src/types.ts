@@ -49,6 +49,7 @@ export interface OmniSyncSettings {
 
   // Desktop Git Backup
   gitBackupEnabled: boolean;
+  gitRemoteUrl: string;
   gitAutoCommitIntervalMinutes: number;
   gitAutoPush: boolean;
   gitCommitMessageTemplate: string;
@@ -88,6 +89,7 @@ export const DEFAULT_SETTINGS: OmniSyncSettings = {
   encryptionPassword: "",
 
   gitBackupEnabled: false,
+  gitRemoteUrl: "",
   gitAutoCommitIntervalMinutes: 30,
   gitAutoPush: true,
   gitCommitMessageTemplate: "OmniSync backup: {{date}}",

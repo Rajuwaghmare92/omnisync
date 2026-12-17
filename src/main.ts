@@ -1,5 +1,5 @@
 import { FileSystemAdapter, Notice, Platform, Plugin, TFile, TFolder } from "obsidian";
-import { runGitBackup } from "./gitBackup";
+import { initializeGitRepository, runGitBackup } from "./gitBackup";
 import {
   buildSyncScopeKey,
   cancelActiveDesktopLoopbackOAuth,
@@ -310,6 +310,33 @@ export default class OmniSyncPlugin extends Plugin {
       new Notice(`Sync error: ${errMsg}`);
     } finally {
       this.isSyncing = false;
+    }
+  }
+
+  async setupGitInVault(remoteUrl: string): Promise<void> {
+    await this.flushPendingSave();
+    if (!Platform.isDesktopApp) {
+      new Notice("Git setup is available on Desktop only.");
+      return;
+    }
+    const adapter = this.app.vault.adapter;
+    if (!(adapter instanceof FileSystemAdapter)) {
+      new Notice("Could not determine local vault path.");
+      return;
+    }
+    try {
+      const msg = await this.runExclusive(() =>
+        initializeGitRepository(
+          adapter.getBasePath(),
+          remoteUrl,
+          this.app.vault.configDir,
+          this.getOwnPluginFolderName()
+        )
+      );
+      new Notice(msg);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      new Notice(`Git setup failed: ${errMsg}`);
     }
   }
 

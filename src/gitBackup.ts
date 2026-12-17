@@ -164,6 +164,53 @@ async function ensureRepoConfigAndIdentity(vaultBasePath: string): Promise<void>
   }
 }
 
+/**
+ * Initializes Git in the vault folder and configures the `origin` remote directly from Obsidian UI
+ * (no PowerShell or terminal required).
+ */
+export async function initializeGitRepository(
+  vaultBasePath: string,
+  remoteUrl: string,
+  configDir = CANONICAL_CONFIG_DIR,
+  ownPluginFolder = "omnisync"
+): Promise<string> {
+  if (!Platform.isDesktopApp) {
+    throw new Error("Git setup is only available on Desktop.");
+  }
+  const fs = await import("fs");
+  const path = await import("path");
+  const gitDir = path.join(vaultBasePath, ".git");
+
+  if (!fs.existsSync(gitDir)) {
+    try {
+      await runGit(vaultBasePath, ["init", "-b", "main"]);
+    } catch {
+      await runGit(vaultBasePath, ["init"]);
+    }
+  }
+
+  await ensureRepoConfigAndIdentity(vaultBasePath);
+  await ensureSafeGitignore(vaultBasePath, configDir, ownPluginFolder);
+
+  const cleanRemote = remoteUrl.trim();
+  if (cleanRemote) {
+    const remotesRes = await runGit(vaultBasePath, ["remote"]);
+    const remotes = remotesRes.stdout
+      .split(/\r?\n/)
+      .map((r) => r.trim())
+      .filter(Boolean);
+    if (remotes.includes("origin")) {
+      await runGit(vaultBasePath, ["remote", "set-url", "origin", cleanRemote]);
+    } else {
+      await runGit(vaultBasePath, ["remote", "add", "origin", cleanRemote]);
+    }
+  }
+
+  return cleanRemote
+    ? "Git initialized and connected to remote repository."
+    : "Git initialized locally.";
+}
+
 export async function runGitBackup(
   vaultBasePath: string,
   settings: OmniSyncSettings,

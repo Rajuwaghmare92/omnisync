@@ -1,5 +1,9 @@
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { decryptBuffer, encryptBuffer, isEncryptedBuffer } from "../src/crypto";
+import { initializeGitRepository, runGitBackup } from "../src/gitBackup";
 import { GoogleDriveSyncClient } from "../src/googleDrive";
 import { DEFAULT_SETTINGS, type OmniSyncSettings, type SyncIndexData } from "../src/types";
 import * as obsidianMock from "./obsidian-mock";
@@ -374,5 +378,24 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
     ).syncVault(ios.asAdapter(), ".obsidian");
     expect(okIos.errors).toEqual([]);
     expect(ios.readText("Key.md")).toBe("Rotated secret");
+  });
+
+  it("initializes Git and connects remote without terminal via initializeGitRepository()", async () => {
+    const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), "omnisync-nogit-"));
+    try {
+      fs.writeFileSync(path.join(tmpVault, "Hello.md"), "# Zero-CLI Git\n");
+      const msg = await initializeGitRepository(
+        tmpVault,
+        "https://github.com/example/vault-backup.git"
+      );
+      expect(msg).toContain("connected to remote");
+      expect(fs.existsSync(path.join(tmpVault, ".git"))).toBe(true);
+      expect(fs.existsSync(path.join(tmpVault, ".gitignore"))).toBe(true);
+
+      const res = await runGitBackup(tmpVault, makeSettings({ gitAutoPush: false }));
+      expect(res.committed).toBe(true);
+    } finally {
+      fs.rmSync(tmpVault, { recursive: true, force: true });
+    }
   });
 });

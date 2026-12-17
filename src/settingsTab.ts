@@ -643,6 +643,28 @@ export class OmniSyncSettingTab extends PluginSettingTab {
         );
 
       new Setting(containerEl)
+        .setName("Git repository URL")
+        .setDesc("Paste your private GitHub/GitLab repo URL, then click Setup Git (no terminal needed).")
+        .addText((text) => {
+          this.bindBlurFlush(text);
+          text
+            .setPlaceholder("https://github.com/username/obsidian-backup.git")
+            .setValue(this.plugin.settings.gitRemoteUrl)
+            .onChange((val) => {
+              this.plugin.settings.gitRemoteUrl = val.trim();
+              this.plugin.saveSettingsDebounced();
+            });
+        })
+        .addButton((btn) =>
+          btn
+            .setButtonText("Setup Git")
+            .setCta()
+            .onClick(async () => {
+              await this.plugin.setupGitInVault(this.plugin.settings.gitRemoteUrl);
+            })
+        );
+
+      new Setting(containerEl)
         .setName("Run Git backup now")
         .addButton((btn) =>
           btn.setButtonText("Backup now").onClick(async () => {

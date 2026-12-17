@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OmniSync — Encrypted Google Drive & Git Sync for Obsidian</title>
+  <style>
+    :root {
+      --bg: #0b0d13;
+      --surface: rgba(255, 255, 255, 0.03);
+      --border: rgba(255, 255, 255, 0.08);
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #8b5cf6;
+      --accent-soft: rgba(139, 92, 246, 0.14);
+      --teal: #34d399;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      background: radial-gradient(circle at 50% 0%, rgba(139, 92, 246, 0.12), transparent 55%), var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 64px 24px 80px;
+    }
+    header {
+      text-align: center;
+      margin-bottom: 40px;
+    }
+    .pill {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #c4b5fd;
+      background: var(--accent-soft);
+      border: 1px solid rgba(139, 92, 246, 0.3);
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin-bottom: 18px;
+    }
+    h1 {
+      font-size: clamp(2.1rem, 5vw, 3.1rem);
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      margin-bottom: 12px;
+    }
+    .subtitle {
+      color: var(--muted);
+      font-size: 1.08rem;
+      max-width: 580px;
+      margin: 0 auto 28px;
+    }
+    .actions {
+      display: flex;
+      justify-content: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      padding: 10px 20px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      transition: opacity 0.15s ease, transform 0.15s ease;
+    }
+    .btn:hover { opacity: 0.9; transform: translateY(-1px); }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-ghost { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
+    .hero-img {
+      width: 100%;
+      border-radius: 16px;
+      border: 1px solid var(--border);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      margin-bottom: 56px;
+      display: block;
+    }
+    .section-title {
+      font-size: 1.25rem;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      margin-bottom: 18px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 14px;
+      margin-bottom: 56px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+    }
+    .card h3 {
+      font-size: 0.98rem;
+      font-weight: 600;
+      margin-bottom: 6px;
+      color: #fff;
+    }
+    .card p {
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+    .steps {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      margin-bottom: 56px;
+    }
+    .step {
+      display: flex;
+      gap: 16px;
+      align-items: flex-start;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+    }
+    .step-num {
+      flex-shrink: 0;
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      color: #c4b5fd;
+      font-weight: 700;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 2px;
+    }
+    .step h3 {
+      font-size: 0.98rem;
+      margin-bottom: 4px;
+    }
+    .step p, .step li {
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+    .step ol {
+      padding-left: 18px;
+      margin-top: 6px;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.84em;
+      background: rgba(255, 255, 255, 0.06);
+      padding: 2px 6px;
+      border-radius: 5px;
+      color: #e5e7eb;
+    }
+    .privacy {
+      border-left: 3px solid var(--teal);
+      background: rgba(52, 211, 153, 0.05);
+      padding: 16px 20px;
+      border-radius: 0 10px 10px 0;
+      font-size: 0.9rem;
+      color: var(--muted);
+      margin-bottom: 48px;
+    }
+    .privacy strong { color: var(--text); }
+    footer {
+      text-align: center;
+      font-size: 0.85rem;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      padding-top: 24px;
+    }
+    footer a { color: #c4b5fd; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="pill">Open Source • MIT License</div>
+      <h1>OmniSync</h1>
+      <p class="subtitle">
+        Sync your Obsidian notes, plugins, themes, and settings across all devices using your own Google Drive—with AES-256-GCM encryption and Desktop Git backup.
+      </p>
+      <div class="actions">
+        <a class="btn btn-primary" href="#how-to-use">How to Use</a>
+        <a class="btn btn-ghost" href="https://github.com/Rajuwaghmare92/omnisync">GitHub Repository</a>
+      </div>
+    </header>
+
+    <img class="hero-img" src="./omnisync-showcase.jpg" alt="OmniSync syncing an encrypted Obsidian vault across Laptop, iPhone, and Android via Google Drive and Git" />
+
+    <h2 class="section-title">What It Syncs</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>Google Drive (All 5 OSes)</h3>
+        <p>Syncs Windows, macOS, Linux, iPhone, and Android directly to your own Google Drive.</p>
+      </div>
+      <div class="card">
+        <h3>Plugins, Themes &amp; Settings</h3>
+        <p>Syncs full <code>.obsidian</code> plugins, themes, snippets, and hotkeys while skipping workspace layouts.</p>
+      </div>
+      <div class="card">
+        <h3>AES-256-GCM E2EE</h3>
+        <p>Encrypts every file locally before upload using Web Crypto API. Keeps both copies on conflict.</p>
+      </div>
+      <div class="card">
+        <h3>Desktop Git Backup</h3>
+        <p>Automatically commits and pushes to Git on desktop while keeping OAuth tokens out of Git.</p>
+      </div>
+    </div>
+
+    <h2 id="how-to-use" class="section-title">How to Use (Step by Step)</h2>
+    <div class="steps">
+      <div class="step">
+        <div class="step-num">1</div>
+        <div>
+          <h3>Create a Free Google Drive OAuth Client</h3>
+          <ol>
+            <li>Open <a href="https://console.cloud.google.com/" style="color:#c4b5fd;">Google Cloud Console</a> and enable the <strong>Google Drive API</strong>.</li>
+            <li>Configure the <strong>OAuth consent screen</strong> (External) and add yourself as a test user (or set to <em>In production</em>).</li>
+            <li>Under <strong>Credentials → Create OAuth client ID</strong>, choose <strong>Desktop app</strong> and copy your Client ID &amp; Secret.</li>
+          </ol>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="step-num">2</div>
+        <div>
+          <h3>Connect Your Computer (Windows / macOS / Linux)</h3>
+          <ol>
+            <li>Install <strong>OmniSync</strong> in Obsidian and open <strong>Settings → OmniSync</strong>.</li>
+            <li>Paste your <strong>Client ID</strong> &amp; <strong>Client Secret</strong>, then click <strong>Sign in with Google</strong>.</li>
+            <li>Turn on <strong>End-to-end encryption</strong> with a strong passphrase, enable auto-sync, and click <strong>Sync now</strong>.</li>
+          </ol>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="step-num">3</div>
+        <div>
+          <h3>Pair iPhone, iPad, or Android in Seconds</h3>
+          <ol>
+            <li>Create an Obsidian vault on your phone with the <strong>exact same vault name</strong>.</li>
+            <li>On Desktop, click <strong>Copy setup bundle</strong>. On Mobile, paste it into <strong>Import setup bundle</strong> and tap <strong>Import</strong>.</li>
+            <li>Enter your E2EE password, tap <strong>Sync now</strong>, then restart Obsidian to load synced plugins &amp; themes.</li>
+          </ol>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="step-num">4</div>
+        <div>
+          <h3>Enable Automatic Git Backup (Optional, Desktop Only)</h3>
+          <ol>
+            <li>Run <code>git init</code> in your vault and link your private GitHub/GitLab remote.</li>
+            <li>In <strong>Settings → OmniSync → Desktop Git backup</strong>, enable <strong>Automatic Git backup</strong> and <strong>Auto-push</strong>.</li>
+          </ol>
+        </div>
+      </div>
+    </div>
+
+    <div class="privacy">
+      <strong>Privacy First:</strong> Zero third-party relay servers and zero telemetry. OmniSync uses the narrow <code>drive.file</code> scope (only accessing files it creates) and excludes <code>data.json</code> &amp; <code>sync-index.json</code> from both Drive and Git.
+    </div>
+
+    <footer>
+      OmniSync by Raju Waghmare • <a href="https://github.com/Rajuwaghmare92/omnisync/blob/main/LICENSE">MIT License</a>
+    </footer>
+  </div>
+</body>
+</html>

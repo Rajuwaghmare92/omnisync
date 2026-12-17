@@ -59,7 +59,7 @@ export interface OmniSyncSettings {
   pendingPkceVerifier?: string;
   /** Paired S256 challenge for pendingPkceVerifier */
   pendingPkceChallenge?: string;
-  /** @deprecated Migrated to sync-index.json to avoid data.json write thrashing */
+  /** Legacy v0 sync index field; migrated to sync-index.json on load */
   syncIndex?: Record<string, SyncFileRecord>;
 }
 

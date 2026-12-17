@@ -55,8 +55,16 @@ export function buildSecretPathsToUntrack(
   return secretFiles;
 }
 
-async function buildGitEnv(): Promise<NodeJS.ProcessEnv> {
-  const proc = await import("process");
+function loadDesktopBuiltin<T>(moduleName: string): T {
+  const req = (window as unknown as { require?: (id: string) => unknown }).require;
+  if (typeof req !== "function") {
+    throw new Error(`Node module "${moduleName}" is only available on Obsidian Desktop.`);
+  }
+  return req(moduleName) as T;
+}
+
+function buildGitEnv(): NodeJS.ProcessEnv {
+  const proc = loadDesktopBuiltin<typeof import("process")>("process");
   const env: NodeJS.ProcessEnv = {
     ...(proc.env ?? {}),
     GIT_TERMINAL_PROMPT: "0",
@@ -76,15 +84,15 @@ async function buildGitEnv(): Promise<NodeJS.ProcessEnv> {
   return env;
 }
 
-async function runGit(
+function runGit(
   cwd: string,
   args: string[]
 ): Promise<{ stdout: string; stderr: string }> {
   if (!Platform.isDesktopApp) {
-    throw new Error("Git backup is only available on Desktop.");
+    return Promise.reject(new Error("Git backup is only available on Desktop."));
   }
-  const { execFile } = await import("child_process");
-  const env = await buildGitEnv();
+  const { execFile } = loadDesktopBuiltin<typeof import("child_process")>("child_process");
+  const env = buildGitEnv();
   return new Promise((resolve, reject) => {
     execFile(
       "git",
@@ -113,8 +121,8 @@ export async function ensureSafeGitignore(
   ownPluginFolder = "omnisync"
 ): Promise<void> {
   if (!Platform.isDesktopApp) return;
-  const fs = await import("fs");
-  const path = await import("path");
+  const fs = loadDesktopBuiltin<typeof import("fs")>("fs");
+  const path = loadDesktopBuiltin<typeof import("path")>("path");
 
   const requiredLines = buildSafeGitignoreEntries(configDir, ownPluginFolder);
   const gitignorePath = path.join(vaultBasePath, ".gitignore");
@@ -143,7 +151,7 @@ export async function ensureSafeGitignore(
 }
 
 async function ensureRepoConfigAndIdentity(vaultBasePath: string): Promise<void> {
-  const proc = await import("process");
+  const proc = loadDesktopBuiltin<typeof import("process")>("process");
   if (proc.platform === "win32") {
     // Prevent Windows 260-character path limit errors on nested plugin/conflict files
     await runGit(vaultBasePath, ["config", "core.longpaths", "true"]).catch(() => undefined);
@@ -177,8 +185,8 @@ export async function initializeGitRepository(
   if (!Platform.isDesktopApp) {
     throw new Error("Git setup is only available on Desktop.");
   }
-  const fs = await import("fs");
-  const path = await import("path");
+  const fs = loadDesktopBuiltin<typeof import("fs")>("fs");
+  const path = loadDesktopBuiltin<typeof import("path")>("path");
   const gitDir = path.join(vaultBasePath, ".git");
 
   if (!fs.existsSync(gitDir)) {
@@ -221,8 +229,8 @@ export async function runGitBackup(
     return { committed: false, pushed: false, message: "Skipped (mobile device)." };
   }
 
-  const fs = await import("fs");
-  const path = await import("path");
+  const fs = loadDesktopBuiltin<typeof import("fs")>("fs");
+  const path = loadDesktopBuiltin<typeof import("path")>("path");
   const gitDir = path.join(vaultBasePath, ".git");
   if (!fs.existsSync(gitDir)) {
     return {

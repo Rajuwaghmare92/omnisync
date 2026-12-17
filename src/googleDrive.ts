@@ -263,7 +263,11 @@ export async function runDesktopLoopbackOAuth(
 
   const { codeVerifier, codeChallenge } = await generatePkcePair();
   const expectedState = generateOAuthState();
-  const http = await import("http");
+  const req = (window as unknown as { require?: (id: string) => unknown }).require;
+  if (typeof req !== "function") {
+    throw new Error("Loopback OAuth server is only supported on Obsidian Desktop.");
+  }
+  const http = req("http") as typeof import("http");
 
   return new Promise((resolve, reject) => {
     let settled = false;

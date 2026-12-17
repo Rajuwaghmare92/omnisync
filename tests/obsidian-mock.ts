@@ -1,5 +1,11 @@
+import { createRequire } from "module";
+
 if (typeof window === "undefined") {
-  (globalThis as unknown as { window: typeof globalThis }).window = globalThis;
+  const nodeReq = createRequire(import.meta.url);
+  (globalThis as unknown as { window: { require: typeof nodeReq } }).window = Object.assign(
+    globalThis,
+    { require: nodeReq }
+  );
 }
 
 export const requestUrl = async (_req?: unknown) => ({

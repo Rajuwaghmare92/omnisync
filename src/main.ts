@@ -6,21 +6,25 @@ import {
   GoogleDriveSyncClient,
 } from "./googleDrive";
 import { OmniSyncSettingTab } from "./settingsTab";
+import { SyncHistoryModal, SyncPreviewModal } from "./syncModals";
 import {
   DEFAULT_SETTINGS,
   type OmniSyncSettings,
   type SyncIndexData,
+  type SyncLogEntry,
   type VaultFileOperations,
 } from "./types";
 
 export default class OmniSyncPlugin extends Plugin {
   settings: OmniSyncSettings = { ...DEFAULT_SETTINGS };
   syncIndexData: SyncIndexData = { scopeKey: "", files: {}, folders: {} };
+  syncHistory: SyncLogEntry[] = [];
   lastStatusText = "Idle";
 
   private startupTimeoutId: number | null = null;
   private syncTimerId: number | null = null;
   private gitTimerId: number | null = null;
+  private editSyncTimeoutId: number | null = null;
   private saveDebounceId: number | null = null;
   private pendingRestartTimers = false;
   private statusBarEl: HTMLElement | null = null;
@@ -38,6 +42,11 @@ export default class OmniSyncPlugin extends Plugin {
 
     if (Platform.isDesktopApp) {
       this.statusBarEl = this.addStatusBarItem();
+      this.statusBarEl.addClass("omnisync-clickable-status");
+      this.statusBarEl.setAttribute("aria-label", "Click to view OmniSync history");
+      this.registerDomEvent(this.statusBarEl, "click", () => {
+        this.openSyncHistoryModal();
+      });
       this.setStatus("Idle");
     }
 
@@ -50,6 +59,22 @@ export default class OmniSyncPlugin extends Plugin {
       name: "Sync vault with Google Drive now",
       callback: async () => {
         await this.triggerCloudSync(true);
+      },
+    });
+
+    this.addCommand({
+      id: "preview-cloud-sync",
+      name: "Preview Google Drive sync changes (dry run)",
+      callback: async () => {
+        await this.previewCloudSync();
+      },
+    });
+
+    this.addCommand({
+      id: "view-sync-history",
+      name: "View sync history",
+      callback: () => {
+        this.openSyncHistoryModal();
       },
     });
 
@@ -70,6 +95,14 @@ export default class OmniSyncPlugin extends Plugin {
       void this.flushPendingSave();
     });
 
+    const onVaultChange = () => {
+      this.scheduleSyncOnEdit();
+    };
+    this.registerEvent(this.app.vault.on("modify", onVaultChange));
+    this.registerEvent(this.app.vault.on("create", onVaultChange));
+    this.registerEvent(this.app.vault.on("delete", onVaultChange));
+    this.registerEvent(this.app.vault.on("rename", onVaultChange));
+
     if (this.settings.syncEnabled && this.settings.syncOnStartup) {
       this.startupTimeoutId = window.setTimeout(() => {
         this.startupTimeoutId = null;
@@ -87,6 +120,10 @@ export default class OmniSyncPlugin extends Plugin {
     if (this.startupTimeoutId !== null) {
       window.clearTimeout(this.startupTimeoutId);
       this.startupTimeoutId = null;
+    }
+    if (this.editSyncTimeoutId !== null) {
+      window.clearTimeout(this.editSyncTimeoutId);
+      this.editSyncTimeoutId = null;
     }
     if (this.saveDebounceId !== null) {
       window.clearTimeout(this.saveDebounceId);
@@ -233,6 +270,68 @@ export default class OmniSyncPlugin extends Plugin {
     });
   }
 
+  openSyncHistoryModal(): void {
+    new SyncHistoryModal(this.app, this.syncHistory).open();
+  }
+
+  private scheduleSyncOnEdit(): void {
+    if (
+      this.unloaded ||
+      !this.settings.syncEnabled ||
+      !this.settings.googleRefreshToken ||
+      this.settings.syncOnEditDelaySeconds <= 0 ||
+      this.isSyncing
+    ) {
+      return;
+    }
+    if (this.editSyncTimeoutId !== null) {
+      window.clearTimeout(this.editSyncTimeoutId);
+    }
+    const delayMs = Math.max(5, this.settings.syncOnEditDelaySeconds) * 1000;
+    this.editSyncTimeoutId = window.setTimeout(() => {
+      this.editSyncTimeoutId = null;
+      if (!this.unloaded && !this.isSyncing) {
+        void this.triggerCloudSync(false);
+      }
+    }, delayMs);
+  }
+
+  async previewCloudSync(): Promise<void> {
+    await this.flushPendingSave();
+    if (this.isSyncing) {
+      new Notice("Sync is already in progress.");
+      return;
+    }
+    if (!this.settings.googleRefreshToken) {
+      new Notice("Connect Google Drive in settings first.");
+      return;
+    }
+    new Notice("Scanning vault & Google Drive for preview...");
+    try {
+      await this.runExclusive(async () => {
+        if (this.unloaded) return;
+        const client = new GoogleDriveSyncClient(
+          this.settings,
+          this.app.vault.getName(),
+          this.syncIndexData,
+          () => this.saveSettings(),
+          async () => {},
+          this.getOwnPluginFolderName(),
+          this.buildVaultFileOperations()
+        );
+        const summary = await client.syncVault(
+          this.app.vault.adapter,
+          this.app.vault.configDir,
+          { dryRun: true }
+        );
+        new SyncPreviewModal(this.app, summary, () => this.triggerCloudSync(true)).open();
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      new Notice(`Preview failed: ${msg}`);
+    }
+  }
+
   async triggerCloudSync(showNotice: boolean): Promise<void> {
     await this.flushPendingSave();
     if (this.isSyncing) {
@@ -277,6 +376,29 @@ export default class OmniSyncPlugin extends Plugin {
             summary.deletedLocal + summary.deletedRemote
           })`;
           this.setStatus(msg);
+
+          this.syncHistory.unshift({
+            timestamp: Date.now(),
+            uploaded: summary.uploaded,
+            downloaded: summary.downloaded,
+            deletedLocal: summary.deletedLocal,
+            deletedRemote: summary.deletedRemote,
+            conflicts: summary.conflicts,
+            errors: summary.errors,
+            conflictPaths: summary.conflictPaths,
+            actions: summary.actions,
+            incrementalUsed: summary.incrementalUsed,
+          });
+          if (this.syncHistory.length > 20) {
+            this.syncHistory.length = 20;
+          }
+
+          if (summary.conflictPaths.length > 0) {
+            new Notice(
+              `Sync saved ${summary.conflictPaths.length} conflict copy(ies): ${summary.conflictPaths[0]}`,
+              10000
+            );
+          }
 
           if (summary.configUpdated) {
             new Notice(

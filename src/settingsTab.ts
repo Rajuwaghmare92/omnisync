@@ -1,5 +1,10 @@
 import { App, Notice, Platform, PluginSettingTab, Setting, TextComponent } from "obsidian";
 import {
+  decodeTransferBundle,
+  encodeTransferBundle,
+  isPinProtectedBundle,
+} from "./crypto";
+import {
   buildGoogleAuthUrl,
   DEFAULT_REDIRECT_URI,
   exchangeGoogleAuthCode,
@@ -7,48 +12,13 @@ import {
   runDesktopLoopbackOAuth,
 } from "./googleDrive";
 import type OmniSyncPlugin from "./main";
-
-interface DeviceTransferBundle {
-  v: 1;
-  cid: string;
-  cs: string;
-  rt: string;
-  root: string;
-  e2ee: boolean;
-}
-
-function encodeTransferBundle(bundle: DeviceTransferBundle): string {
-  const bytes = new TextEncoder().encode(JSON.stringify(bundle));
-  let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return `OMNISYNC1:${btoa(bin)}`;
-}
-
-function decodeTransferBundle(code: string): DeviceTransferBundle {
-  const trimmed = code.trim();
-  if (!trimmed.startsWith("OMNISYNC1:")) {
-    throw new Error("Invalid setup bundle format (must start with OMNISYNC1:).");
-  }
-  const bin = atob(trimmed.slice("OMNISYNC1:".length));
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  const parsed = JSON.parse(new TextDecoder().decode(bytes)) as Partial<DeviceTransferBundle>;
-  if (parsed.v !== 1 || !parsed.cid || !parsed.rt) {
-    throw new Error("Incomplete setup bundle.");
-  }
-  return {
-    v: 1,
-    cid: parsed.cid,
-    cs: parsed.cs ?? "",
-    rt: parsed.rt,
-    root: parsed.root ?? "OmniSync-Obsidian",
-    e2ee: Boolean(parsed.e2ee),
-  };
-}
+import { QrPairingModal } from "./syncModals";
 
 export class OmniSyncSettingTab extends PluginSettingTab {
   private authCodeInput = "";
   private importBundleInput = "";
+  private exportTransferPin = "";
+  private importTransferPin = "";
   private precomputedPkceChallenge = "";
   private isSigningIn = false;
 
@@ -91,6 +61,8 @@ export class OmniSyncSettingTab extends PluginSettingTab {
     containerEl.empty();
     this.authCodeInput = "";
     this.importBundleInput = "";
+    this.exportTransferPin = "";
+    this.importTransferPin = "";
 
     if (
       this.plugin.settings.pendingPkceVerifier &&
@@ -118,7 +90,7 @@ export class OmniSyncSettingTab extends PluginSettingTab {
     if (isConnected) {
       new Setting(containerEl)
         .setName("Quick actions")
-        .setDesc("Trigger an immediate sync, verify connectivity, or disconnect this device.")
+        .setDesc("Trigger a sync, preview pending changes, view recent logs, test connectivity, or disconnect.")
         .addButton((btn) =>
           btn
             .setButtonText("Sync now")
@@ -127,6 +99,16 @@ export class OmniSyncSettingTab extends PluginSettingTab {
               await this.plugin.triggerCloudSync(true);
               this.display();
             })
+        )
+        .addButton((btn) =>
+          btn.setButtonText("Preview").onClick(async () => {
+            await this.plugin.previewCloudSync();
+          })
+        )
+        .addButton((btn) =>
+          btn.setButtonText("Sync log").onClick(() => {
+            this.plugin.openSyncHistoryModal();
+          })
         )
         .addButton((btn) =>
           btn.setButtonText("Test connection").onClick(async () => {
@@ -145,23 +127,54 @@ export class OmniSyncSettingTab extends PluginSettingTab {
         );
 
       new Setting(containerEl)
-        .setName("Pair another device (iOS / Android / Desktop)")
+        .setName("Pair another device (QR code or setup bundle)")
         .setDesc(
-          "Copies an OAuth setup bundle to your clipboard so you can connect iPhone, iPad, Android, or another computer in one paste without repeating browser sign-in (your E2EE password is excluded for security)."
+          "Optional Transfer PIN encrypts the bundle. Your E2EE password is always excluded for security."
+        )
+        .addText((text) => {
+          text.inputEl.type = "password";
+          text
+            .setPlaceholder("Optional Transfer PIN")
+            .onChange((val) => {
+              this.exportTransferPin = val.trim();
+            });
+        })
+        .addButton((btn) =>
+          btn.setButtonText("Show QR").onClick(async () => {
+            const bundle = await encodeTransferBundle(
+              {
+                v: 1,
+                cid: this.plugin.settings.googleClientId,
+                cs: this.plugin.settings.googleClientSecret,
+                rt: this.plugin.settings.googleRefreshToken,
+                root: this.plugin.settings.remoteRootFolderName,
+                e2ee: this.plugin.settings.encryptionEnabled,
+              },
+              this.exportTransferPin
+            );
+            new QrPairingModal(this.app, bundle, Boolean(this.exportTransferPin)).open();
+          })
         )
         .addButton((btn) =>
-          btn.setButtonText("Copy setup bundle").onClick(async () => {
-            const bundle = encodeTransferBundle({
-              v: 1,
-              cid: this.plugin.settings.googleClientId,
-              cs: this.plugin.settings.googleClientSecret,
-              rt: this.plugin.settings.googleRefreshToken,
-              root: this.plugin.settings.remoteRootFolderName,
-              e2ee: this.plugin.settings.encryptionEnabled,
-            });
+          btn.setButtonText("Copy bundle").onClick(async () => {
+            const bundle = await encodeTransferBundle(
+              {
+                v: 1,
+                cid: this.plugin.settings.googleClientId,
+                cs: this.plugin.settings.googleClientSecret,
+                rt: this.plugin.settings.googleRefreshToken,
+                root: this.plugin.settings.remoteRootFolderName,
+                e2ee: this.plugin.settings.encryptionEnabled,
+              },
+              this.exportTransferPin
+            );
             try {
               await navigator.clipboard.writeText(bundle);
-              new Notice("Setup bundle copied! Paste it into 'Import setup bundle' on your iPhone/other device.");
+              new Notice(
+                this.exportTransferPin
+                  ? "PIN-protected setup bundle copied!"
+                  : "Setup bundle copied! Paste it into 'Import setup bundle' on your iPhone/other device."
+              );
             } catch (err) {
               new Notice(
                 `Could not access clipboard: ${err instanceof Error ? err.message : String(err)}`
@@ -186,23 +199,33 @@ export class OmniSyncSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Import setup bundle (fast iOS / mobile setup)")
-      .setDesc("Paste an OMNISYNC1:... setup bundle copied from your connected Windows/Mac desktop.")
+      .setDesc("Paste an OMNISYNC1 or OMNISYNC2 setup bundle (plus Transfer PIN if PIN-protected).")
       .addText((text) =>
         text
-          .setPlaceholder("OMNISYNC1:...")
+          .setPlaceholder("OMNISYNC1:... or OMNISYNC2:...")
           .setValue(this.importBundleInput)
           .onChange((val) => {
             this.importBundleInput = val.trim();
           })
       )
+      .addText((text) => {
+        text.inputEl.type = "password";
+        text.setPlaceholder("Transfer PIN (if set)").onChange((val) => {
+          this.importTransferPin = val.trim();
+        });
+      })
       .addButton((btn) =>
         btn.setButtonText("Import").onClick(async () => {
           if (!this.importBundleInput) {
-            new Notice("Paste the OMNISYNC1:... setup bundle first.");
+            new Notice("Paste the setup bundle first.");
+            return;
+          }
+          if (isPinProtectedBundle(this.importBundleInput) && !this.importTransferPin) {
+            new Notice("Enter the Transfer PIN for this OMNISYNC2 bundle.");
             return;
           }
           try {
-            const b = decodeTransferBundle(this.importBundleInput);
+            const b = await decodeTransferBundle(this.importBundleInput, this.importTransferPin);
             await this.plugin.resetSyncState(false);
             this.plugin.settings.googleClientId = b.cid;
             this.plugin.settings.googleClientSecret = b.cs;
@@ -212,6 +235,7 @@ export class OmniSyncSettingTab extends PluginSettingTab {
             this.plugin.settings.remoteRootFolderName = b.root;
             this.plugin.settings.encryptionEnabled = b.e2ee;
             this.importBundleInput = "";
+            this.importTransferPin = "";
             await this.plugin.saveSettings();
             new Notice(
               b.e2ee
@@ -511,6 +535,62 @@ export class OmniSyncSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         })
       );
+
+    new Setting(containerEl)
+      .setName("Sync after editing delay (seconds)")
+      .setDesc("Automatically sync X seconds after editing a note (minimum 5s, or 0 to disable).")
+      .addText((text) => {
+        this.bindValidatedBlur(text, (raw) => {
+          const trimmed = raw.trim();
+          if (!trimmed) return String(this.plugin.settings.syncOnEditDelaySeconds);
+          const parsed = Number(trimmed);
+          const safe =
+            !Number.isFinite(parsed) || parsed <= 0 ? 0 : Math.max(5, Math.round(parsed));
+          this.plugin.settings.syncOnEditDelaySeconds = safe;
+          return String(safe);
+        });
+        text
+          .setValue(String(this.plugin.settings.syncOnEditDelaySeconds))
+          .onChange((val) => {
+            const trimmed = val.trim();
+            if (!trimmed) return;
+            const parsed = Number(trimmed);
+            if (!Number.isFinite(parsed) || parsed < 0) return;
+            this.plugin.settings.syncOnEditDelaySeconds =
+              parsed === 0 ? 0 : Math.max(5, Math.round(parsed));
+            this.plugin.saveSettingsDebounced();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName("Incremental Google Drive sync")
+      .setDesc("Uses Google Drive Changes API for faster background syncs (with automatic daily full scan).")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.useIncrementalDriveSync).onChange(async (val) => {
+          this.plugin.settings.useIncrementalDriveSync = val;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Excluded folders and patterns")
+      .setDesc("One path or glob pattern per line (e.g. Videos/, *.mp4, Archive/**).")
+      .addTextArea((area) => {
+        area.inputEl.rows = 3;
+        area.inputEl.addEventListener("blur", () => {
+          void this.plugin.flushPendingSave();
+        });
+        area
+          .setPlaceholder("Videos/\n*.mp4\nTemp/**")
+          .setValue((this.plugin.settings.excludedPaths ?? []).join("\n"))
+          .onChange((val) => {
+            this.plugin.settings.excludedPaths = val
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean);
+            this.plugin.saveSettingsDebounced();
+          });
+      });
 
     // --- Section 2: Config & Plugins Sync ---
     new Setting(containerEl).setName("Plugins, themes, and configuration sync").setHeading();

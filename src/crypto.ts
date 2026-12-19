@@ -168,3 +168,81 @@ export async function computeEncryptionKeyId(
   );
   return `e2ee-${full.slice(0, 16)}`;
 }
+
+export interface DeviceTransferBundle {
+  v: 1;
+  cid: string;
+  cs: string;
+  rt: string;
+  root: string;
+  e2ee: boolean;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+export function isPinProtectedBundle(code: string): boolean {
+  return code.trim().startsWith("OMNISYNC2:");
+}
+
+export async function encodeTransferBundle(
+  bundle: DeviceTransferBundle,
+  transferPin = ""
+): Promise<string> {
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(bundle));
+  const cleanPin = (transferPin ?? "").trim();
+  if (!cleanPin) {
+    return `OMNISYNC1:${bytesToBase64(jsonBytes)}`;
+  }
+  const encrypted = await encryptBuffer(jsonBytes.buffer, cleanPin, "omnisync-setup-bundle-v2");
+  return `OMNISYNC2:${bytesToBase64(new Uint8Array(encrypted))}`;
+}
+
+export async function decodeTransferBundle(
+  code: string,
+  transferPin = ""
+): Promise<DeviceTransferBundle> {
+  const trimmed = code.trim();
+  let jsonBytes: Uint8Array;
+
+  if (trimmed.startsWith("OMNISYNC2:")) {
+    const cleanPin = (transferPin ?? "").trim();
+    if (!cleanPin) {
+      throw new Error("This setup bundle is PIN-protected. Enter the Transfer PIN first.");
+    }
+    const encryptedBytes = base64ToBytes(trimmed.slice("OMNISYNC2:".length));
+    const plain = await decryptBuffer(
+      encryptedBytes.buffer as ArrayBuffer,
+      cleanPin,
+      "omnisync-setup-bundle-v2"
+    );
+    jsonBytes = new Uint8Array(plain);
+  } else if (trimmed.startsWith("OMNISYNC1:")) {
+    jsonBytes = base64ToBytes(trimmed.slice("OMNISYNC1:".length));
+  } else {
+    throw new Error("Invalid setup bundle format (must start with OMNISYNC1: or OMNISYNC2:).");
+  }
+
+  const parsed = JSON.parse(new TextDecoder().decode(jsonBytes)) as Partial<DeviceTransferBundle>;
+  if (parsed.v !== 1 || !parsed.cid || !parsed.rt) {
+    throw new Error("Incomplete setup bundle.");
+  }
+  return {
+    v: 1,
+    cid: parsed.cid,
+    cs: parsed.cs ?? "",
+    rt: parsed.rt,
+    root: parsed.root ?? "OmniSync-Obsidian",
+    e2ee: Boolean(parsed.e2ee),
+  };
+}

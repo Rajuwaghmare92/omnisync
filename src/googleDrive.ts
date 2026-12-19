@@ -1,5 +1,4 @@
 import {
-  Platform,
   requestUrl,
   type DataAdapter,
   type RequestUrlParam,
@@ -13,6 +12,26 @@ import {
   isEncryptedBuffer,
   sha256Hex,
 } from "./crypto";
+import {
+  buildMultipartRelatedBody,
+  buildSyncScopeKey,
+  getHeaderCaseInsensitive,
+  normalizeRemoteRootSegments,
+  parseRemoteMtime,
+  runWithConcurrency,
+  sleep,
+} from "./driveUtils";
+import {
+  buildGoogleAuthUrl,
+  cancelActiveDesktopLoopbackOAuth,
+  DEFAULT_REDIRECT_URI,
+  exchangeGoogleAuthCode,
+  generateOAuthState,
+  generatePkcePair,
+  GOOGLE_TOKEN_URL,
+  type OAuthTokenResponse,
+  runDesktopLoopbackOAuth,
+} from "./googleOAuth";
 import type {
   OmniSyncSettings,
   SyncFileRecord,
@@ -31,19 +50,25 @@ import {
   validatePortablePath,
 } from "./vaultScanner";
 
-const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
-const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+export {
+  buildGoogleAuthUrl,
+  cancelActiveDesktopLoopbackOAuth,
+  DEFAULT_REDIRECT_URI,
+  exchangeGoogleAuthCode,
+  extractAuthCode,
+  generateOAuthState,
+  generatePkcePair,
+  runDesktopLoopbackOAuth,
+} from "./googleOAuth";
+export {
+  buildMultipartRelatedBody,
+  buildSyncScopeKey,
+  normalizeRemoteRootSegments,
+};
+
 const DRIVE_API_BASE = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3";
 const FOLDER_MIME = "application/vnd.google-apps.folder";
-const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
-export const DEFAULT_REDIRECT_URI = "http://127.0.0.1";
-
-interface OAuthTokenResponse {
-  access_token?: string;
-  refresh_token?: string;
-  expires_in?: number | string;
-}
 
 interface DriveFileItem {
   id: string;
@@ -52,7 +77,14 @@ interface DriveFileItem {
   modifiedTime?: string;
   size?: string;
   parents?: string[];
+  trashed?: boolean;
   appProperties?: Record<string, string>;
+}
+
+interface DriveChangeItem {
+  removed?: boolean;
+  fileId: string;
+  file?: DriveFileItem;
 }
 
 interface RemoteFileEntry {
@@ -67,414 +99,8 @@ interface RemoteScanResult {
   folders: Map<string, string>; // canonical NFC folder path -> remote folder ID
   caseCollisions: Set<string>; // lowercased canonical paths with simultaneous remote case collisions
   collisionWarnings: string[];
-}
-
-function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function getHeaderCaseInsensitive(
-  headers: Record<string, string> | undefined,
-  targetLower: string
-): string | undefined {
-  if (!headers) return undefined;
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === targetLower) return v;
-  }
-  return undefined;
-}
-
-/**
- * Builds an atomic binary `multipart/related` body combining JSON metadata + raw binary media
- * in a single HTTP request, eliminating 2-step 0-byte orphan files on network drops.
- */
-export function buildMultipartRelatedBody(
-  metadataJson: string,
-  media: ArrayBuffer,
-  boundary: string
-): ArrayBuffer {
-  const enc = new TextEncoder();
-  const preamble = enc.encode(
-    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadataJson}\r\n--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`
-  );
-  const epilogue = enc.encode(`\r\n--${boundary}--`);
-  const mediaBytes = new Uint8Array(media);
-
-  const combined = new Uint8Array(
-    preamble.byteLength + mediaBytes.byteLength + epilogue.byteLength
-  );
-  combined.set(preamble, 0);
-  combined.set(mediaBytes, preamble.byteLength);
-  combined.set(epilogue, preamble.byteLength + mediaBytes.byteLength);
-  return combined.buffer;
-}
-
-export async function generatePkcePair(): Promise<{
-  codeVerifier: string;
-  codeChallenge: string;
-}> {
-  const rand = crypto.getRandomValues(new Uint8Array(32));
-  const codeVerifier = base64UrlEncode(rand);
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(codeVerifier)
-  );
-  const codeChallenge = base64UrlEncode(new Uint8Array(digest));
-  return { codeVerifier, codeChallenge };
-}
-
-export function generateOAuthState(): string {
-  return base64UrlEncode(crypto.getRandomValues(new Uint8Array(16)));
-}
-
-export function buildGoogleAuthUrl(
-  clientId: string,
-  redirectUri = DEFAULT_REDIRECT_URI,
-  codeChallenge?: string,
-  state?: string
-): string {
-  const params = new URLSearchParams({
-    client_id: clientId.trim(),
-    redirect_uri: redirectUri,
-    response_type: "code",
-    scope: DRIVE_SCOPE,
-    access_type: "offline",
-    prompt: "consent",
-    ...(codeChallenge
-      ? { code_challenge: codeChallenge, code_challenge_method: "S256" }
-      : {}),
-    ...(state ? { state } : {}),
-  });
-  return `${GOOGLE_AUTH_URL}?${params.toString()}`;
-}
-
-export function extractAuthCode(input: string): string {
-  const trimmed = input.trim().replace(/^["']+|["']+$/g, "").trim();
-  if (!trimmed) return "";
-
-  if (/^https?:\/\//i.test(trimmed)) {
-    try {
-      const url = new URL(trimmed);
-      const err = url.searchParams.get("error");
-      if (err) {
-        throw new Error(`Google authorization denied: ${err}`);
-      }
-      const code = url.searchParams.get("code");
-      if (code) return code.trim();
-    } catch (e) {
-      if (e instanceof Error && e.message.startsWith("Google authorization denied:")) {
-        throw e;
-      }
-    }
-  }
-
-  if (trimmed.startsWith("?") || /(?:^|&)code=/.test(trimmed) || /(?:^|&)error=/.test(trimmed)) {
-    const qs = trimmed.startsWith("?") ? trimmed.slice(1) : trimmed;
-    const params = new URLSearchParams(qs);
-    const err = params.get("error");
-    if (err) {
-      throw new Error(`Google authorization denied: ${err}`);
-    }
-    const code = params.get("code");
-    if (code) return code.trim();
-  }
-
-  // Only URL-decode if the raw pasted code looks URL-encoded for an auth code prefix (e.g., 4%2F...)
-  if (/^4%2F/i.test(trimmed) && /%[0-9A-Fa-f]{2}/.test(trimmed)) {
-    try {
-      return decodeURIComponent(trimmed).trim();
-    } catch {
-      return trimmed;
-    }
-  }
-
-  return trimmed;
-}
-
-export async function exchangeGoogleAuthCode(
-  clientId: string,
-  clientSecret: string,
-  rawCodeOrUrl: string,
-  redirectUri = DEFAULT_REDIRECT_URI,
-  codeVerifier?: string
-): Promise<{ accessToken: string; refreshToken: string; expiresAt: number }> {
-  const code = extractAuthCode(rawCodeOrUrl);
-  if (!code) {
-    throw new Error("Authorization code is empty.");
-  }
-
-  const body = new URLSearchParams({
-    code,
-    client_id: clientId.trim(),
-    client_secret: clientSecret.trim(),
-    redirect_uri: redirectUri,
-    grant_type: "authorization_code",
-    ...(codeVerifier ? { code_verifier: codeVerifier } : {}),
-  }).toString();
-
-  const res = await requestUrl({
-    url: GOOGLE_TOKEN_URL,
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body,
-    throw: false,
-  });
-
-  if (res.status !== 200) {
-    throw new Error(`Google OAuth exchange failed (${res.status}): ${res.text}`);
-  }
-
-  const data = res.json as OAuthTokenResponse;
-  if (!data || typeof data.access_token !== "string") {
-    throw new Error("Invalid Google OAuth token response.");
-  }
-  return {
-    accessToken: data.access_token,
-    refreshToken: typeof data.refresh_token === "string" ? data.refresh_token : "",
-    expiresAt: Date.now() + (Number(data.expires_in ?? 3600) - 60) * 1000,
-  };
-}
-
-let activeLoopbackCancel: (() => void) | null = null;
-
-export function cancelActiveDesktopLoopbackOAuth(): void {
-  if (activeLoopbackCancel) {
-    activeLoopbackCancel();
-    activeLoopbackCancel = null;
-  }
-}
-
-/**
- * Starts a temporary 2-minute loopback HTTP server on Desktop (`127.0.0.1:<ephemeral-port>`),
- * automatically closing any previous pending loopback listener if clicked twice.
- */
-export async function runDesktopLoopbackOAuth(
-  clientId: string,
-  clientSecret: string
-): Promise<{ accessToken: string; refreshToken: string; expiresAt: number }> {
-  if (!Platform.isDesktopApp) {
-    throw new Error("Loopback OAuth server is only supported on Desktop.");
-  }
-  cancelActiveDesktopLoopbackOAuth();
-
-  const { codeVerifier, codeChallenge } = await generatePkcePair();
-  const expectedState = generateOAuthState();
-  const req = (window as unknown as { require?: (id: string) => unknown }).require;
-  if (typeof req !== "function") {
-    throw new Error("Loopback OAuth server is only supported on Obsidian Desktop.");
-  }
-  const http = req("http") as typeof import("http");
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const sockets = new Set<import("net").Socket>();
-
-    const cleanupServer = () => {
-      window.clearTimeout(timer);
-      for (const s of sockets) {
-        try {
-          s.destroy();
-        } catch {
-          // Ignore socket destroy errors
-        }
-      }
-      sockets.clear();
-      try {
-        server.close();
-      } catch {
-        // Ignore close errors
-      }
-      if (activeLoopbackCancel === cancelSelf) {
-        activeLoopbackCancel = null;
-      }
-    };
-
-    const cancelSelf = () => {
-      if (!settled) {
-        settled = true;
-        cleanupServer();
-        reject(new Error("Previous sign-in attempt was replaced by a new sign-in request."));
-      }
-    };
-    activeLoopbackCancel = cancelSelf;
-
-    const server = http.createServer((req, res) => {
-      void (async () => {
-      try {
-        const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
-        const errParam = reqUrl.searchParams.get("error");
-        const code = reqUrl.searchParams.get("code");
-        const returnedState = reqUrl.searchParams.get("state");
-
-        if (errParam) {
-          res.writeHead(400, {
-            "Content-Type": "text/html; charset=utf-8",
-            Connection: "close",
-          });
-          res.end("<h3>Google authorization was cancelled or denied. You may close this tab.</h3>");
-          if (!settled) {
-            settled = true;
-            cleanupServer();
-            const hint =
-              errParam === "redirect_uri_mismatch"
-                ? " (Make sure your Google Cloud OAuth Client ID is type 'Desktop app', not 'Web application'.)"
-                : "";
-            reject(new Error(`Google OAuth denied: ${errParam}${hint}`));
-          }
-          return;
-        }
-
-        if (!code) {
-          res.writeHead(200, { "Content-Type": "text/plain", Connection: "close" });
-          res.end("Waiting for Google OAuth callback...");
-          return;
-        }
-
-        if (returnedState !== expectedState) {
-          res.writeHead(400, {
-            "Content-Type": "text/html; charset=utf-8",
-            Connection: "close",
-          });
-          res.end("<h3>Invalid OAuth state parameter. Please restart sign-in from Obsidian.</h3>");
-          if (!settled) {
-            settled = true;
-            cleanupServer();
-            reject(new Error("Google OAuth state mismatch (CSRF check failed)."));
-          }
-          return;
-        }
-
-        if (!settled) {
-          settled = true;
-          const addr = server.address();
-          const port = typeof addr === "object" && addr ? addr.port : 80;
-          const redirectUri = `http://127.0.0.1:${port}`;
-          let tokens: { accessToken: string; refreshToken: string; expiresAt: number };
-          try {
-            tokens = await exchangeGoogleAuthCode(
-              clientId,
-              clientSecret,
-              code,
-              redirectUri,
-              codeVerifier
-            );
-          } catch (exchangeErr) {
-            res.writeHead(500, {
-              "Content-Type": "text/html; charset=utf-8",
-              Connection: "close",
-            });
-            res.end(
-              "<h3>Google sign-in failed while exchanging authorization code. Check your Client Secret in Obsidian.</h3>"
-            );
-            cleanupServer();
-            reject(exchangeErr instanceof Error ? exchangeErr : new Error(String(exchangeErr)));
-            return;
-          }
-          res.writeHead(200, {
-            "Content-Type": "text/html; charset=utf-8",
-            Connection: "close",
-          });
-          res.end(
-            "<h3>Connected to Google Drive! You can close this browser tab and return to Obsidian.</h3>"
-          );
-          cleanupServer();
-          resolve(tokens);
-        }
-      } catch (err) {
-        if (!settled) {
-          settled = true;
-          cleanupServer();
-          reject(err instanceof Error ? err : new Error(String(err)));
-        }
-      }
-      })();
-    });
-
-    server.on("connection", (socket) => {
-      sockets.add(socket);
-      socket.on("close", () => sockets.delete(socket));
-    });
-
-    const timer = window.setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        cleanupServer();
-        reject(new Error("Google sign-in timed out after 2 minutes."));
-      }
-    }, 120_000);
-
-    server.on("error", (err) => {
-      if (!settled) {
-        settled = true;
-        cleanupServer();
-        reject(err);
-      }
-    });
-
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr !== "object") {
-        settled = true;
-        cleanupServer();
-        reject(new Error("Could not bind local loopback OAuth port."));
-        return;
-      }
-      const redirectUri = `http://127.0.0.1:${addr.port}`;
-      const authUrl = buildGoogleAuthUrl(clientId, redirectUri, codeChallenge, expectedState);
-      try {
-        window.open(authUrl, "_blank");
-      } catch (openErr) {
-        if (!settled) {
-          settled = true;
-          cleanupServer();
-          reject(openErr instanceof Error ? openErr : new Error("Failed to open browser window."));
-        }
-      }
-    });
-  });
-}
-
-export function normalizeRemoteRootSegments(remoteRootFolderName: string): string[] {
-  const segments = (remoteRootFolderName ?? "")
-    .split("/")
-    .map((s) => s.trim().normalize("NFC"))
-    .filter(Boolean);
-  return segments.length > 0 ? segments : ["OmniSync-Obsidian"];
-}
-
-export function buildSyncScopeKey(settings: OmniSyncSettings, vaultName: string): string {
-  const rootPath = normalizeRemoteRootSegments(settings.remoteRootFolderName).join("/");
-  return `${settings.googleClientId.trim()}|${rootPath}|${vaultName.normalize("NFC")}`;
-}
-
-async function runWithConcurrency<T>(
-  items: T[],
-  concurrency: number,
-  worker: (item: T) => Promise<void>
-): Promise<void> {
-  if (items.length === 0) return;
-  let idx = 0;
-  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    while (idx < items.length) {
-      const current = items[idx++];
-      await worker(current);
-    }
-  });
-  await Promise.all(runners);
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => window.setTimeout(r, ms));
-}
-
-function parseRemoteMtime(modifiedTime?: string): number {
-  if (!modifiedTime) return 0;
-  const parsed = Date.parse(modifiedTime);
-  return Number.isFinite(parsed) ? parsed : 0;
+  newPageToken?: string;
+  incrementalUsed?: boolean;
 }
 
 export class GoogleDriveSyncClient {
@@ -869,7 +495,147 @@ export class GoogleDriveSyncClient {
       }
     }
 
-    return { files, folders, caseCollisions, collisionWarnings };
+    const newPageToken = await this.fetchChangesStartPageToken();
+    return { files, folders, caseCollisions, collisionWarnings, newPageToken, incrementalUsed: false };
+  }
+
+  private async fetchChangesStartPageToken(): Promise<string | undefined> {
+    try {
+      const token = await this.ensureAccessToken(false);
+      const res = await requestUrl({
+        url: `${DRIVE_API_BASE}/changes/startPageToken`,
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+        throw: false,
+      });
+      if (res.status !== 200) return undefined;
+      const data = this.parseValidatedJson<{ startPageToken?: string }>(
+        res,
+        "GET /changes/startPageToken"
+      );
+      return typeof data.startPageToken === "string" ? data.startPageToken : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async listRemoteItemsIncremental(
+    vaultRootId: string,
+    prevIndex: Record<string, SyncFileRecord>,
+    prevFolders: Record<string, string>,
+    startPageToken: string
+  ): Promise<RemoteScanResult> {
+    const files = new Map<string, RemoteFileEntry>();
+    const folders = new Map<string, string>(Object.entries(prevFolders));
+    const folderIdToPath = new Map<string, string>([[vaultRootId, ""]]);
+    const fileIdToPath = new Map<string, string>();
+
+    for (const [fPath, fId] of folders) {
+      folderIdToPath.set(fId, fPath);
+    }
+    for (const [p, rec] of Object.entries(prevIndex)) {
+      files.set(p, {
+        id: rec.remoteId,
+        mtime: rec.remoteMtime,
+        size: rec.size,
+        duplicateIds: [],
+      });
+      fileIdToPath.set(rec.remoteId, p);
+    }
+
+    try {
+      let pageToken: string | undefined = startPageToken;
+      let latestStartPageToken: string | undefined;
+
+      while (pageToken) {
+        const params = new URLSearchParams({
+          pageToken,
+          fields:
+            "nextPageToken,newStartPageToken,changes(removed,fileId,file(id,name,mimeType,modifiedTime,size,parents,trashed))",
+          pageSize: "1000",
+        });
+        const res = await this.requestWithRetry((token) => ({
+          url: `${DRIVE_API_BASE}/changes?${params.toString()}`,
+          method: "GET",
+          headers: { Authorization: `Bearer ${token}` },
+        }));
+
+        if (res.status !== 200) {
+          return this.listAllRemoteItems(vaultRootId);
+        }
+
+        const data = this.parseValidatedJson<{
+          nextPageToken?: string;
+          newStartPageToken?: string;
+          changes?: DriveChangeItem[];
+        }>(res, "GET /changes");
+
+        for (const ch of data.changes ?? []) {
+          const item = ch.file;
+          if (ch.removed || !item || item.trashed) {
+            const oldFilePath = fileIdToPath.get(ch.fileId);
+            if (oldFilePath) {
+              files.delete(oldFilePath);
+              fileIdToPath.delete(ch.fileId);
+            } else if (folderIdToPath.has(ch.fileId) && ch.fileId !== vaultRootId) {
+              // Folder removed remotely -> full scan ensures all nested descendants are accounted for
+              return this.listAllRemoteItems(vaultRootId);
+            }
+            continue;
+          }
+
+          if (item.mimeType === FOLDER_MIME) {
+            // Folder added, renamed, or moved -> full scan guarantees accurate nested path resolution
+            return this.listAllRemoteItems(vaultRootId);
+          }
+
+          const parentId = item.parents?.[0];
+          if (!parentId || !folderIdToPath.has(parentId)) {
+            // Unknown parent (could be another Drive app folder or a newly created subfolder) -> full scan if not in cache
+            continue;
+          }
+
+          const unsafeNameErr = hasUnsafeRemoteName(item.name);
+          if (unsafeNameErr) {
+            return this.listAllRemoteItems(vaultRootId);
+          }
+
+          const parentPrefix = folderIdToPath.get(parentId)!;
+          const normName = item.name.normalize("NFC");
+          const itemPath = parentPrefix ? `${parentPrefix}/${normName}` : normName;
+
+          const oldPath = fileIdToPath.get(item.id);
+          if (oldPath && oldPath !== itemPath) {
+            files.delete(oldPath);
+          }
+
+          const mtime = parseRemoteMtime(item.modifiedTime);
+          files.set(itemPath, {
+            id: item.id,
+            mtime,
+            size: Number(item.size ?? 0),
+            duplicateIds: [],
+          });
+          fileIdToPath.set(item.id, itemPath);
+        }
+
+        if (data.newStartPageToken) {
+          latestStartPageToken = data.newStartPageToken;
+        }
+        pageToken = data.nextPageToken;
+      }
+
+      return {
+        files,
+        folders,
+        caseCollisions: new Set(),
+        collisionWarnings: [],
+        newPageToken: latestStartPageToken ?? startPageToken,
+        incrementalUsed: true,
+      };
+    } catch {
+      return this.listAllRemoteItems(vaultRootId);
+    }
   }
 
   private async renameRemoteFileMetadata(
@@ -1151,8 +917,10 @@ export class GoogleDriveSyncClient {
 
   async syncVault(
     adapter: DataAdapter,
-    configDir: string
+    configDir: string,
+    options?: { dryRun?: boolean; forceFullScan?: boolean }
   ): Promise<SyncSummary> {
+    const dryRun = Boolean(options?.dryRun);
     this.validateE2eeSettings();
     const currentEncKeyId = await computeEncryptionKeyId(
       this.settings.encryptionEnabled,
@@ -1167,7 +935,11 @@ export class GoogleDriveSyncClient {
       conflicts: 0,
       skippedLargeFiles: 0,
       configUpdated: false,
+      conflictPaths: [],
+      actions: [],
       errors: [],
+      dryRun,
+      incrementalUsed: false,
     };
 
     const vaultRootId = await this.getVaultRootFolderId();
@@ -1199,10 +971,32 @@ export class GoogleDriveSyncClient {
     const nextIndex: Record<string, SyncFileRecord> = { ...prevIndex };
     const nextFolders: Record<string, string> = { ...prevFolders };
 
+    const FULL_SCAN_INTERVAL_MS = 24 * 60 * 60 * 1000;
+    const canUseIncremental =
+      Boolean(this.settings.useIncrementalDriveSync) &&
+      !options?.forceFullScan &&
+      scopeMatches &&
+      wasBootstrapped &&
+      Boolean(this.syncIndexData.driveChangesPageToken) &&
+      Date.now() - (this.syncIndexData.lastFullScanTime ?? 0) < FULL_SCAN_INTERVAL_MS;
+
     const [localScan, remoteScan] = await Promise.all([
       scanLocalVault(adapter, configDir, this.settings, this.ownPluginFolder),
-      this.listAllRemoteItems(vaultRootId),
+      canUseIncremental
+        ? this.listRemoteItemsIncremental(
+            vaultRootId,
+            prevIndex,
+            prevFolders,
+            this.syncIndexData.driveChangesPageToken!
+          )
+        : this.listAllRemoteItems(vaultRootId),
     ]);
+
+    summary.incrementalUsed = Boolean(remoteScan.incrementalUsed);
+    const nextPageToken = remoteScan.newPageToken;
+    const nextLastFullScanTime = remoteScan.incrementalUsed
+      ? this.syncIndexData.lastFullScanTime ?? Date.now()
+      : Date.now();
 
     summary.errors.push(...localScan.collisions, ...remoteScan.collisionWarnings);
 
@@ -1279,6 +1073,7 @@ export class GoogleDriveSyncClient {
       conflictSha: string
     ): Promise<void> => {
       const conflictCanonical = await allocateUniqueConflictCanonical(baseCanonical);
+      summary.conflictPaths.push(conflictCanonical);
       const conflictLocal = toLocalPath(conflictCanonical, configDir);
       await this.ensureLocalParentDirs(adapter, conflictLocal);
       await this.writeLocalFile(adapter, conflictLocal, conflictContent);
@@ -1335,12 +1130,15 @@ export class GoogleDriveSyncClient {
     let checkpointChain = Promise.resolve();
     let bootstrapCompleted = wasBootstrapped;
     const maybeCheckpoint = async (force = false): Promise<void> => {
+      if (dryRun) return;
       if (!force && opsSinceCheckpoint < 10) return;
       opsSinceCheckpoint = 0;
       const snapshot: SyncIndexData = {
         scopeKey: currentScopeKey,
         rootFolderId: vaultRootId,
         bootstrapped: bootstrapCompleted,
+        driveChangesPageToken: nextPageToken,
+        lastFullScanTime: nextLastFullScanTime,
         files: { ...nextIndex },
         folders: { ...nextFolders },
       };
@@ -1410,7 +1208,8 @@ export class GoogleDriveSyncClient {
         }
       };
 
-      for (const [oldPath, prev] of Object.entries(prevIndex)) {
+      if (!dryRun) {
+        for (const [oldPath, prev] of Object.entries(prevIndex)) {
         const lower = oldPath.toLowerCase();
         if (blockedLower.has(lower)) continue;
 
@@ -1574,6 +1373,7 @@ export class GoogleDriveSyncClient {
             handledPaths.add(curRemoteKey);
           }
         }
+      }
       }
 
       const rawAllPaths = new Set<string>([
@@ -1820,14 +1620,19 @@ export class GoogleDriveSyncClient {
 
                 if (precheck.unchanged) {
                   if (!allowLocalDeletes) continue;
+                  summary.actions.push({ action: "delete-local", path: canonicalPath });
+                  summary.deletedLocal++;
+                  if (dryRun) continue;
                   await this.safeTrashLocal(adapter, targetLocalPath);
                   delete nextIndex[canonicalPath];
-                  summary.deletedLocal++;
                   opsSinceCheckpoint++;
                   await maybeCheckpoint();
                   continue;
                 }
 
+                summary.actions.push({ action: "upload", path: canonicalPath });
+                summary.uploaded++;
+                if (dryRun) continue;
                 const up = await this.uploadFile(
                   vaultRootId,
                   canonicalPath,
@@ -1842,12 +1647,14 @@ export class GoogleDriveSyncClient {
                   sha256: precheck.verified.sha256,
                   encKeyId: currentEncKeyId,
                 };
-                summary.uploaded++;
                 opsSinceCheckpoint++;
                 await maybeCheckpoint();
                 continue;
               }
 
+              summary.actions.push({ action: "upload", path: canonicalPath });
+              summary.uploaded++;
+              if (dryRun) continue;
               const verified = await readVerifiedLocal(targetLocalPath);
               const up = await this.uploadFile(vaultRootId, canonicalPath, verified.buf);
               nextIndex[canonicalPath] = {
@@ -1859,7 +1666,6 @@ export class GoogleDriveSyncClient {
                 sha256: verified.sha256,
                 encKeyId: currentEncKeyId,
               };
-              summary.uploaded++;
               opsSinceCheckpoint++;
               await maybeCheckpoint();
               continue;
@@ -1874,18 +1680,22 @@ export class GoogleDriveSyncClient {
                 remote.duplicateIds.length === 0;
               if (remoteUnchanged) {
                 if (!allowRemoteDeletes) continue;
+                summary.actions.push({ action: "delete-remote", path: canonicalPath });
+                summary.deletedRemote++;
+                if (dryRun) continue;
                 await this.trashRemoteItem(remote.id);
                 delete nextIndex[canonicalPath];
-                summary.deletedRemote++;
                 opsSinceCheckpoint++;
                 await maybeCheckpoint();
                 continue;
               }
 
+              summary.actions.push({ action: "download", path: canonicalPath });
+              summary.downloaded++;
+              if (dryRun) continue;
               const buf = await this.downloadFile(remote.id, canonicalPath);
               const remoteSha = await sha256Hex(buf);
               await writeLocalAndRecord(canonicalPath, remote.id, remote.mtime, buf, remoteSha);
-              summary.downloaded++;
 
               if (remote.duplicateIds.length > 0) {
                 await reconcileRemoteDuplicates(
@@ -1948,6 +1758,9 @@ export class GoogleDriveSyncClient {
 
               // Local content changed OR E2EE setting/password changed while remote is untouched (R2-BUG-02)
               if ((localChanged || encKeyChanged) && !remoteChanged) {
+                summary.actions.push({ action: "upload", path: canonicalPath });
+                summary.uploaded++;
+                if (dryRun) continue;
                 const up = await this.uploadFile(
                   vaultRootId,
                   canonicalPath,
@@ -1963,13 +1776,15 @@ export class GoogleDriveSyncClient {
                   sha256: verifiedLocal.sha256,
                   encKeyId: currentEncKeyId,
                 };
-                summary.uploaded++;
                 opsSinceCheckpoint++;
                 await maybeCheckpoint();
                 continue;
               }
 
               if (!localChanged && remoteChanged && !hasRemoteDuplicates) {
+                summary.actions.push({ action: "download", path: canonicalPath });
+                summary.downloaded++;
+                if (dryRun) continue;
                 const remoteBuf = await this.downloadFile(remote.id, canonicalPath);
                 const remoteSha = await sha256Hex(remoteBuf);
                 await writeLocalAndRecord(
@@ -1979,9 +1794,28 @@ export class GoogleDriveSyncClient {
                   remoteBuf,
                   remoteSha
                 );
-                summary.downloaded++;
                 opsSinceCheckpoint++;
                 await maybeCheckpoint();
+                continue;
+              }
+
+              if (dryRun) {
+                if (
+                  isFreshBootstrap &&
+                  !prev &&
+                  canonicalPath.startsWith(`${CANONICAL_CONFIG_DIR}/`)
+                ) {
+                  summary.actions.push({ action: "download", path: canonicalPath });
+                  summary.downloaded++;
+                } else {
+                  summary.actions.push({ action: "conflict", path: canonicalPath });
+                  summary.conflicts++;
+                  if (this.settings.conflictStrategy === "keep-both" || verifiedLocal.mtime >= remote.mtime) {
+                    summary.uploaded++;
+                  } else {
+                    summary.downloaded++;
+                  }
+                }
                 continue;
               }
 
@@ -2036,6 +1870,7 @@ export class GoogleDriveSyncClient {
               }
 
               summary.conflicts++;
+              summary.actions.push({ action: "conflict", path: canonicalPath });
               if (this.settings.conflictStrategy === "keep-both") {
                 await saveConflictAndMaybeUpload(canonicalPath, remoteBuf, remoteSha);
 
@@ -2093,7 +1928,7 @@ export class GoogleDriveSyncClient {
       });
 
       // --- Two-pass empty folder sync (Pass 1: shallowest-first creations; Pass 2: deepest-first deletions, R2-BUG-06) ---
-      if (this.settings.syncEmptyFolders) {
+      if (!dryRun && this.settings.syncEmptyFolders) {
         const allFolderPaths = new Set<string>([
           ...localScan.folders,
           ...remoteScan.folders.keys(),
@@ -2192,16 +2027,22 @@ export class GoogleDriveSyncClient {
         bootstrapCompleted = true;
       }
     } finally {
-      this.syncIndexData.scopeKey = currentScopeKey;
-      this.syncIndexData.rootFolderId = vaultRootId;
-      this.syncIndexData.bootstrapped = bootstrapCompleted;
-      this.syncIndexData.files = nextIndex;
-      this.syncIndexData.folders = nextFolders;
-      await maybeCheckpoint(true);
+      if (!dryRun) {
+        this.syncIndexData.scopeKey = currentScopeKey;
+        this.syncIndexData.rootFolderId = vaultRootId;
+        this.syncIndexData.bootstrapped = bootstrapCompleted;
+        this.syncIndexData.driveChangesPageToken = nextPageToken;
+        this.syncIndexData.lastFullScanTime = nextLastFullScanTime;
+        this.syncIndexData.files = nextIndex;
+        this.syncIndexData.folders = nextFolders;
+        await maybeCheckpoint(true);
+      }
     }
 
-    this.settings.lastSyncTime = Date.now();
-    await this.saveSettings();
+    if (!dryRun) {
+      this.settings.lastSyncTime = Date.now();
+      await this.saveSettings();
+    }
     return summary;
   }
 }

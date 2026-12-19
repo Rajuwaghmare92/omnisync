@@ -192,5 +192,32 @@ export class Setting {
     this.dropdowns.push(dd);
     return this;
   }
+  addTextArea(cb: (area: TextComponent) => any) {
+    const a = new TextComponent();
+    cb(a);
+    this.texts.push(a);
+    return this;
+  }
+}
+export class Modal {
+  contentEl: any = {
+    empty() {},
+    createEl() {
+      return { setText() {} };
+    },
+    createDiv() {
+      return {
+        createEl() {},
+        createDiv() {
+          return { createSpan() {} };
+        },
+        setText() {},
+        appendChild() {},
+      };
+    },
+  };
+  constructor(public app: any) {}
+  open() {}
+  close() {}
 }
 export class App {}

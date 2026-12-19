@@ -43,7 +43,58 @@ export function hasUnsafeRemoteName(rawName: string): string | null {
 export type ConfigSyncToggles = Pick<
   OmniSyncSettings,
   "syncPlugins" | "syncThemes" | "syncSnippets" | "syncAppSettings"
->;
+> & {
+  excludedPaths?: string[];
+};
+
+function matchesExcludePattern(canonicalPath: string, rawPattern: string): boolean {
+  const pattern = normalizePathNFC(rawPattern);
+  if (!pattern) return false;
+
+  // Plain folder or exact path (no wildcards): match exact or anything under folder/
+  if (!pattern.includes("*") && !pattern.includes("?")) {
+    return canonicalPath === pattern || canonicalPath.startsWith(`${pattern}/`);
+  }
+
+  // Convert glob pattern (`**`, `*`, `?`) into a safe anchored RegExp.
+  // Patterns without `/` match at any folder depth (just like `.gitignore` `*.mp4`).
+  let regexStr = pattern.includes("/") ? "^" : "^(?:.*/)?";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        if (pattern[i + 2] === "/") {
+          regexStr += "(?:.*/)?";
+          i += 2;
+        } else {
+          regexStr += ".*";
+          i += 1;
+        }
+      } else {
+        regexStr += "[^/]*";
+      }
+    } else if (ch === "?") {
+      regexStr += "[^/]";
+    } else {
+      regexStr += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  regexStr += "(?:/.*)?$";
+
+  try {
+    return new RegExp(regexStr).test(canonicalPath);
+  } catch {
+    return false;
+  }
+}
+
+export function isPathExcluded(canonicalPath: string, excludedPaths?: string[]): boolean {
+  if (!excludedPaths || excludedPaths.length === 0) return false;
+  for (const raw of excludedPaths) {
+    if (matchesExcludePattern(canonicalPath, raw)) return true;
+  }
+  return false;
+}
 
 /**
  * Normalizes slashes, trims leading/trailing slashes, and converts Unicode to canonical NFC
@@ -183,6 +234,8 @@ export function shouldSyncPath(
   const canonical = toCanonicalPath(relPath, configDir);
   if (!canonical) return false;
 
+  if (isPathExcluded(canonical, settings.excludedPaths)) return false;
+
   const segments = canonical.split("/");
   for (const seg of segments) {
     if (!seg || seg === "." || seg === ".." || IGNORED_SEGMENTS.has(seg)) return false;
@@ -241,6 +294,7 @@ export function shouldSyncFolder(
   if (!settings.syncEmptyFolders) return false;
   const canonical = toCanonicalPath(relFolderPath, configDir);
   if (!canonical || canonical.startsWith(".")) return false;
+  if (isPathExcluded(canonical, settings.excludedPaths)) return false;
   const segments = canonical.split("/");
   for (const seg of segments) {
     if (IGNORED_SEGMENTS.has(seg) || seg.startsWith(".")) return false;

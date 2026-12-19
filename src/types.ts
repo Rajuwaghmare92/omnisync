@@ -15,6 +15,10 @@ export interface SyncIndexData {
   rootFolderId?: string;
   /** True only after initial vault bootstrap finishes without skipping/clobbering config files */
   bootstrapped?: boolean;
+  /** Google Drive Changes API startPageToken for fast incremental background sync */
+  driveChangesPageToken?: string;
+  /** Timestamp of the last full Drive tree walk (periodic fallback safety check) */
+  lastFullScanTime?: number;
   files: Record<string, SyncFileRecord>;
   folders: Record<string, string>; // canonical folder path -> remote folder ID
 }
@@ -32,10 +36,13 @@ export interface OmniSyncSettings {
   syncEnabled: boolean;
   syncIntervalMinutes: number;
   syncOnStartup: boolean;
+  syncOnEditDelaySeconds: number;
+  useIncrementalDriveSync: boolean;
   conflictStrategy: "newest-wins" | "keep-both";
   maxFileSizeMB: number;
   maxDeletionsPerSync: number;
   syncEmptyFolders: boolean;
+  excludedPaths: string[];
 
   // .obsidian config sync toggles
   syncPlugins: boolean;
@@ -75,10 +82,13 @@ export const DEFAULT_SETTINGS: OmniSyncSettings = {
   syncEnabled: false,
   syncIntervalMinutes: 5,
   syncOnStartup: true,
+  syncOnEditDelaySeconds: 0,
+  useIncrementalDriveSync: true,
   conflictStrategy: "keep-both",
   maxFileSizeMB: 50,
   maxDeletionsPerSync: 50,
   syncEmptyFolders: true,
+  excludedPaths: [],
 
   syncPlugins: true,
   syncThemes: true,
@@ -121,6 +131,11 @@ export interface VaultFileOperations {
   trashFile?: (localPath: string) => Promise<void>;
 }
 
+export interface SyncPreviewItem {
+  action: "upload" | "download" | "delete-local" | "delete-remote" | "conflict";
+  path: string;
+}
+
 export interface SyncSummary {
   uploaded: number;
   downloaded: number;
@@ -129,5 +144,22 @@ export interface SyncSummary {
   conflicts: number;
   skippedLargeFiles: number;
   configUpdated: boolean;
+  conflictPaths: string[];
+  actions: SyncPreviewItem[];
   errors: string[];
+  dryRun?: boolean;
+  incrementalUsed?: boolean;
+}
+
+export interface SyncLogEntry {
+  timestamp: number;
+  uploaded: number;
+  downloaded: number;
+  deletedLocal: number;
+  deletedRemote: number;
+  conflicts: number;
+  errors: string[];
+  conflictPaths: string[];
+  actions: SyncPreviewItem[];
+  incrementalUsed?: boolean;
 }

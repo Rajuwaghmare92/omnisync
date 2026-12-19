@@ -3,10 +3,18 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { decryptBuffer, encryptBuffer, isEncryptedBuffer } from "../src/crypto";
+import {
+  decodeTransferBundle,
+  decryptBuffer,
+  encodeTransferBundle,
+  encryptBuffer,
+  isEncryptedBuffer,
+  isPinProtectedBundle,
+} from "../src/crypto";
 import { initializeGitRepository, runGitBackup } from "../src/gitBackup";
 import { GoogleDriveSyncClient } from "../src/googleDrive";
 import { DEFAULT_SETTINGS, type OmniSyncSettings, type SyncIndexData } from "../src/types";
+import { shouldSyncPath } from "../src/vaultScanner";
 import * as obsidianMock from "./obsidian-mock";
 
 class PaginatedDriveMock {
@@ -559,5 +567,113 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
         expect(d.v.readText("Shared.md")).toBe(`Step ${round}`);
       }
     }
+  });
+
+  it("encrypts and decrypts PIN-protected OMNISYNC2 setup bundles and rejects wrong PINs", async () => {
+    const bundle = {
+      v: 1 as const,
+      cid: "client-id.apps.googleusercontent.com",
+      cs: "GOCSPX-secret",
+      rt: "1//refresh-token",
+      root: "OmniSync-Obsidian",
+      e2ee: true,
+    };
+
+    const plainCode = await encodeTransferBundle(bundle);
+    expect(plainCode.startsWith("OMNISYNC1:")).toBe(true);
+    expect(isPinProtectedBundle(plainCode)).toBe(false);
+    expect(await decodeTransferBundle(plainCode)).toEqual(bundle);
+
+    const pinCode = await encodeTransferBundle(bundle, "4920");
+    expect(pinCode.startsWith("OMNISYNC2:")).toBe(true);
+    expect(isPinProtectedBundle(pinCode)).toBe(true);
+    await expect(decodeTransferBundle(pinCode, "")).rejects.toThrow(/PIN-protected/i);
+    await expect(decodeTransferBundle(pinCode, "0000")).rejects.toThrow(/wrong encryption password/i);
+    expect(await decodeTransferBundle(pinCode, "4920")).toEqual(bundle);
+  });
+
+  it("respects custom excludedPaths folder and glob patterns during sync", async () => {
+    const cfg = {
+      syncPlugins: true,
+      syncThemes: true,
+      syncSnippets: true,
+      syncAppSettings: true,
+      excludedPaths: ["Videos/", "*.mp4", "Archive/**", ".obsidian/plugins/heavy-plugin"],
+    };
+
+    expect(shouldSyncPath("Notes/Today.md", ".obsidian", cfg)).toBe(true);
+    expect(shouldSyncPath("Videos/clip.mov", ".obsidian", cfg)).toBe(false);
+    expect(shouldSyncPath("Media/demo.mp4", ".obsidian", cfg)).toBe(false);
+    expect(shouldSyncPath("Archive/2025/old.md", ".obsidian", cfg)).toBe(false);
+    expect(shouldSyncPath(".obsidian/plugins/heavy-plugin/main.js", ".obsidian", cfg)).toBe(false);
+    expect(shouldSyncPath(".obsidian/plugins/tasks/main.js", ".obsidian", cfg)).toBe(true);
+  });
+
+  it("previews pending sync changes via dryRun without mutating local files, Drive, or syncIndex", async () => {
+    const win = new SimpleAdapter();
+    win.writeText("LocalNew.md", "new note");
+    const idx: SyncIndexData = { scopeKey: "", files: {}, folders: {} };
+    let savedIndexCount = 0;
+
+    const client = new GoogleDriveSyncClient(
+      makeSettings(),
+      "PreviewVault",
+      idx,
+      async () => {},
+      async () => {
+        savedIndexCount++;
+      }
+    );
+
+    const preview = await client.syncVault(win.asAdapter(), ".obsidian", { dryRun: true });
+    expect(preview.dryRun).toBe(true);
+    expect(preview.uploaded).toBe(1);
+    expect(preview.actions).toEqual([{ action: "upload", path: "LocalNew.md" }]);
+    // Dry run must NOT upload to Drive or mutate syncIndex
+    expect([...drive.files.values()].filter((f) => f.name === "LocalNew.md").length).toBe(0);
+    expect(savedIndexCount).toBe(0);
+    expect(Object.keys(idx.files).length).toBe(0);
+  });
+
+  it("reports conflictPaths and actions cleanly on concurrent keep-both edits", async () => {
+    const win = new SimpleAdapter();
+    const ios = new SimpleAdapter();
+    let winIdx: SyncIndexData = { scopeKey: "", files: {}, folders: {} };
+    let iosIdx: SyncIndexData = { scopeKey: "", files: {}, folders: {} };
+
+    const syncWin = () =>
+      new GoogleDriveSyncClient(
+        makeSettings(),
+        "C",
+        winIdx,
+        async () => {},
+        async (s) => {
+          winIdx = s;
+        }
+      ).syncVault(win.asAdapter(), ".obsidian");
+    const syncIos = () =>
+      new GoogleDriveSyncClient(
+        makeSettings(),
+        "C",
+        iosIdx,
+        async () => {},
+        async (s) => {
+          iosIdx = s;
+        }
+      ).syncVault(ios.asAdapter(), ".obsidian");
+
+    win.writeText("Meet.md", "base");
+    await syncWin();
+    await syncIos();
+
+    win.writeText("Meet.md", "win-edit");
+    await syncWin();
+    ios.writeText("Meet.md", "ios-edit");
+    const res = await syncIos();
+
+    expect(res.conflicts).toBe(1);
+    expect(res.conflictPaths.length).toBe(1);
+    expect(res.conflictPaths[0]).toContain("Meet (conflict ");
+    expect(res.actions.some((a) => a.action === "conflict" && a.path === "Meet.md")).toBe(true);
   });
 });

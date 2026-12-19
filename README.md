@@ -56,4 +56,11 @@ npm test
 npm run build
 ```
 
+---
+
+## Support & Custom Development
+
+- **Plugin Support & Feedback:** [qa.rajuofficial@gmail.com](mailto:qa.rajuofficial@gmail.com) or [GitHub Issues](https://github.com/Rajuwaghmare92/omnisync/issues)
+- **Freelance App & Plugin Development:** Available for custom mobile apps, web apps, desktop tools, and Obsidian plugins. Reach out at [qa.rajuofficial@gmail.com](mailto:qa.rajuofficial@gmail.com).
+
 Released under the [MIT License](LICENSE).

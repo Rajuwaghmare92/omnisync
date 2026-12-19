@@ -589,9 +589,18 @@ export class GoogleDriveSyncClient {
             return this.listAllRemoteItems(vaultRootId);
           }
 
+          if (item.mimeType.startsWith("application/vnd.google-apps.")) {
+            continue;
+          }
+
           const parentId = item.parents?.[0];
+          const oldPath = fileIdToPath.get(item.id);
           if (!parentId || !folderIdToPath.has(parentId)) {
-            // Unknown parent (could be another Drive app folder or a newly created subfolder) -> full scan if not in cache
+            if (oldPath) {
+              // File moved out of this vault's synced folder tree
+              files.delete(oldPath);
+              fileIdToPath.delete(item.id);
+            }
             continue;
           }
 
@@ -604,9 +613,21 @@ export class GoogleDriveSyncClient {
           const normName = item.name.normalize("NFC");
           const itemPath = parentPrefix ? `${parentPrefix}/${normName}` : normName;
 
-          const oldPath = fileIdToPath.get(item.id);
           if (oldPath && oldPath !== itemPath) {
             files.delete(oldPath);
+          }
+
+          const existingAtPath = files.get(itemPath);
+          if (existingAtPath && existingAtPath.id !== item.id) {
+            // Duplicate sibling file on Drive -> fall back to full scan for duplicate reconciliation
+            return this.listAllRemoteItems(vaultRootId);
+          }
+
+          const lower = itemPath.toLowerCase();
+          for (const existingKey of files.keys()) {
+            if (existingKey !== itemPath && existingKey.toLowerCase() === lower) {
+              return this.listAllRemoteItems(vaultRootId);
+            }
           }
 
           const mtime = parseRemoteMtime(item.modifiedTime);
@@ -971,12 +992,15 @@ export class GoogleDriveSyncClient {
     const nextIndex: Record<string, SyncFileRecord> = { ...prevIndex };
     const nextFolders: Record<string, string> = { ...prevFolders };
 
+    const categoryTogglesUnchanged =
+      Object.keys(prevIndex).length === Object.keys(rawPrevIndex).length;
     const FULL_SCAN_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const canUseIncremental =
       Boolean(this.settings.useIncrementalDriveSync) &&
       !options?.forceFullScan &&
       scopeMatches &&
       wasBootstrapped &&
+      categoryTogglesUnchanged &&
       Boolean(this.syncIndexData.driveChangesPageToken) &&
       Date.now() - (this.syncIndexData.lastFullScanTime ?? 0) < FULL_SCAN_INTERVAL_MS;
 

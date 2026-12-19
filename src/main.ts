@@ -1,4 +1,4 @@
-import { FileSystemAdapter, Notice, Platform, Plugin, TFile, TFolder } from "obsidian";
+import { FileSystemAdapter, Notice, Platform, Plugin, TAbstractFile, TFile, TFolder } from "obsidian";
 import { initializeGitRepository, runGitBackup } from "./gitBackup";
 import {
   buildSyncScopeKey,
@@ -14,6 +14,7 @@ import {
   type SyncLogEntry,
   type VaultFileOperations,
 } from "./types";
+import { shouldSyncPath } from "./vaultScanner";
 
 export default class OmniSyncPlugin extends Plugin {
   settings: OmniSyncSettings = { ...DEFAULT_SETTINGS };
@@ -95,7 +96,18 @@ export default class OmniSyncPlugin extends Plugin {
       void this.flushPendingSave();
     });
 
-    const onVaultChange = () => {
+    const onVaultChange = (file: TAbstractFile) => {
+      if (!(file instanceof TFile)) return;
+      if (
+        !shouldSyncPath(
+          file.path,
+          this.app.vault.configDir,
+          this.settings,
+          this.getOwnPluginFolderName()
+        )
+      ) {
+        return;
+      }
       this.scheduleSyncOnEdit();
     };
     this.registerEvent(this.app.vault.on("modify", onVaultChange));

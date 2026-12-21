@@ -280,7 +280,11 @@ export class OmniSyncSettingTab extends PluginSettingTab {
       .setDesc("From Google Cloud Console (OAuth 2.0 Desktop app client). Need help? Click Setup guide.")
       .addButton((btn) =>
         btn.setButtonText("Setup guide").onClick(() => {
-          window.open("https://rajuwaghmare92.github.io/omnisync/#how-to-use", "_blank");
+          window.open(
+            "https://rajuwaghmare92.github.io/omnisync/#how-to-use",
+            "_blank",
+            "noopener,noreferrer"
+          );
         })
       )
       .addText((text) => {

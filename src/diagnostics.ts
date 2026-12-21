@@ -29,7 +29,9 @@ export function redactSecrets(text: string): string {
     .replace(/GOCSPX-[A-Za-z0-9_-]+/g, "GOCSPX-[REDACTED]")
     .replace(/ya29\.[A-Za-z0-9._-]+/g, "ya29.[REDACTED]")
     .replace(/1\/\/[A-Za-z0-9._-]+/g, "1//[REDACTED]")
-    .replace(/OMNISYNC[12]:[A-Za-z0-9+/=_-]+/g, "OMNISYNC:[REDACTED]")
+    .replace(/OMNISYNC[12]:[A-Za-z0-9+/=._-]+/g, "OMNISYNC:[REDACTED]")
+    .replace(/\b\d+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com\b/g, "[CLIENT_ID_REDACTED]")
+    .replace(/(client_secret|refresh_token|access_token)=([^&\s]+)/gi, "$1=[REDACTED]")
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]");
 }
 
@@ -47,7 +49,7 @@ export function getActionableErrorHint(rawMessage: string): string | null {
   if (
     msg.includes("accessnotconfigured") ||
     msg.includes("drive api has not been used") ||
-    msg.includes("google drive api") && msg.includes("disabled")
+    (msg.includes("google drive api") && msg.includes("disabled"))
   ) {
     return "Open Google Cloud Console -> APIs & Services -> Library, search 'Google Drive API', and click Enable.";
   }
@@ -55,7 +57,7 @@ export function getActionableErrorHint(rawMessage: string): string | null {
   if (
     msg.includes("access_denied") ||
     msg.includes("verification") ||
-    msg.includes("testing") && msg.includes("blocked")
+    (msg.includes("testing") && msg.includes("blocked"))
   ) {
     return "In Google Cloud Console -> OAuth consent screen, add your Gmail under 'Test users' (or set status to 'In production').";
   }

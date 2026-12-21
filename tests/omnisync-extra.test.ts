@@ -685,13 +685,17 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
 
   it("redacts secrets and builds safe diagnostic reports with actionable error hints", () => {
     const leaked =
-      "OAuth error GOCSPX-abc123 ya29.tok_xyz 1//ref_tok OMNISYNC2:abcdef Bearer secret99";
+      "OAuth error GOCSPX-abc123 ya29.tok_xyz 1//ref_tok OMNISYNC2:abcdef Bearer secret99 123456-abc.apps.googleusercontent.com client_secret=xyz refresh_token=r123 access_token=a123";
     const redacted = redactSecrets(leaked);
     expect(redacted).not.toContain("GOCSPX-abc123");
     expect(redacted).not.toContain("ya29.tok_xyz");
     expect(redacted).not.toContain("1//ref_tok");
     expect(redacted).not.toContain("OMNISYNC2:abcdef");
     expect(redacted).not.toContain("secret99");
+    expect(redacted).not.toContain("123456-abc.apps.googleusercontent.com");
+    expect(redacted).not.toContain("client_secret=xyz");
+    expect(redacted).not.toContain("refresh_token=r123");
+    expect(redacted).not.toContain("access_token=a123");
 
     expect(getActionableErrorHint("invalid_grant: Token has been expired")).toMatch(
       /In production/i

@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to **Omni GitDrive Sync** (`omni-gitdrive-sync`) are documented here.
+
+## [1.0.12] - 2026-12-21
+### Added
+- `CHANGELOG.md` for clear per-version release notes.
+- **Releases** link in the plugin showcase homepage footer.
+
+### Improved
+- Hardened secret redaction in diagnostic reports (`client_secret`, `refresh_token`, `access_token`, and OAuth Client ID patterns).
+- Added `noopener,noreferrer` to external **Setup guide** link.
+
+## [1.0.11] - 2026-12-21
+### Added
+- **Copy diagnostics** button at the top of Settings (copies a safe, redacted status report—zero tokens or note contents).
+- **Actionable error hints** appended to sync, preview, Google sign-in, and Git setup errors.
+- **Setup guide** button beside Google OAuth Client ID.
+- **First-sync safety hint** recommending **Preview** before syncing a newly connected device.
+- **Troubleshooting FAQ** in `README.md` and the showcase homepage.
+
+## [1.0.10] - 2026-12-21
+### Changed
+- Moved **Support & feedback** (`qa.rajuofficial@gmail.com`) to the top of the Settings tab for faster visibility.
+
+## [1.0.9] - 2026-12-19
+### Added
+- Support contact (`qa.rajuofficial@gmail.com`) and freelance app/plugin development info in `README.md`, showcase page, and Settings tab.

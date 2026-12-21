@@ -271,6 +271,26 @@
       <strong>Privacy First:</strong> Zero third-party relay servers and zero telemetry. OmniSync uses the narrow <code>drive.file</code> scope (only accessing files it creates) and excludes <code>data.json</code> &amp; <code>sync-index.json</code> from both Drive and Git.
     </div>
 
+    <h2 class="section-title">Troubleshooting FAQ</h2>
+    <div class="grid" style="margin-bottom: 48px;">
+      <div class="card">
+        <h3>Google token expires after 7 days?</h3>
+        <p>In Google Cloud Console → <strong>OAuth consent screen → Audience</strong>, set status to <strong>In production</strong> instead of Testing.</p>
+      </div>
+      <div class="card">
+        <h3>Easy iPhone &amp; Android setup</h3>
+        <p>Connect Desktop first, click <strong>Copy bundle</strong> or <strong>Show QR</strong>, then paste it on mobile using the exact same vault name.</p>
+      </div>
+      <div class="card">
+        <h3>Offline E2EE recovery</h3>
+        <p>Use the standalone <code>scripts/decrypt-backup.mjs</code> script in the repo to decrypt Drive backups offline with your passphrase.</p>
+      </div>
+      <div class="card">
+        <h3>Git backup on mobile?</h3>
+        <p>Git runs on Desktop only. Mobile syncs to Google Drive, and your Desktop automatically commits &amp; pushes those notes to Git.</p>
+      </div>
+    </div>
+
     <h2 class="section-title">Support &amp; Freelance Development</h2>
     <div class="grid" style="margin-bottom: 48px;">
       <div class="card">

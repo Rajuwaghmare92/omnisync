@@ -11,6 +11,12 @@ import {
   isEncryptedBuffer,
   isPinProtectedBundle,
 } from "../src/crypto";
+import {
+  buildDiagnosticReport,
+  formatErrorWithHint,
+  getActionableErrorHint,
+  redactSecrets,
+} from "../src/diagnostics";
 import { initializeGitRepository, runGitBackup } from "../src/gitBackup";
 import { GoogleDriveSyncClient } from "../src/googleDrive";
 import { DEFAULT_SETTINGS, type OmniSyncSettings, type SyncIndexData } from "../src/types";
@@ -675,5 +681,57 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
     expect(res.conflictPaths.length).toBe(1);
     expect(res.conflictPaths[0]).toContain("Meet (conflict ");
     expect(res.actions.some((a) => a.action === "conflict" && a.path === "Meet.md")).toBe(true);
+  });
+
+  it("redacts secrets and builds safe diagnostic reports with actionable error hints", () => {
+    const leaked =
+      "OAuth error GOCSPX-abc123 ya29.tok_xyz 1//ref_tok OMNISYNC2:abcdef Bearer secret99";
+    const redacted = redactSecrets(leaked);
+    expect(redacted).not.toContain("GOCSPX-abc123");
+    expect(redacted).not.toContain("ya29.tok_xyz");
+    expect(redacted).not.toContain("1//ref_tok");
+    expect(redacted).not.toContain("OMNISYNC2:abcdef");
+    expect(redacted).not.toContain("secret99");
+
+    expect(getActionableErrorHint("invalid_grant: Token has been expired")).toMatch(
+      /In production/i
+    );
+    expect(getActionableErrorHint("accessNotConfigured: Drive API disabled")).toMatch(
+      /Google Drive API/i
+    );
+    expect(getActionableErrorHint("decrypt failed: OperationError")).toMatch(/E2EE/i);
+    expect(getActionableErrorHint("some unknown error")).toBeNull();
+    expect(formatErrorWithHint("invalid_grant")).toContain("Fix:");
+
+    const report = buildDiagnosticReport({
+      pluginVersion: "1.0.11",
+      platform: "Windows",
+      lastStatusText: "Sync error Bearer secret99",
+      settings: makeSettings({
+        googleRefreshToken: "1//super-secret-refresh",
+        encryptionEnabled: true,
+        lastSyncTime: 1700000000000,
+      }),
+      syncHistory: [
+        {
+          timestamp: 1700000000000,
+          uploaded: 0,
+          downloaded: 0,
+          deletedLocal: 0,
+          deletedRemote: 0,
+          conflicts: 0,
+          errors: ["Failed with GOCSPX-mysecret"],
+          conflictPaths: [],
+          actions: [],
+        },
+      ],
+    });
+
+    expect(report).toContain("Plugin version: 1.0.11");
+    expect(report).toContain("Google Drive connected: Yes");
+    expect(report).toContain("E2EE enabled: Yes");
+    expect(report).not.toContain("super-secret-refresh");
+    expect(report).not.toContain("GOCSPX-mysecret");
+    expect(report).not.toContain("secret99");
   });
 });

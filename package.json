@@ -1,6 +1,6 @@
 {
   "name": "omni-gitdrive-sync",
-  "version": "1.0.10",
+  "version": "1.0.11",
   "description": "All-in-one Obsidian sync: Google Drive (with E2EE and full plugins/themes sync) + automatic Git backup.",
   "main": "main.js",
   "license": "MIT",

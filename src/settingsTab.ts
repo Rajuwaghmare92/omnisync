@@ -4,6 +4,7 @@ import {
   encodeTransferBundle,
   isPinProtectedBundle,
 } from "./crypto";
+import { formatErrorWithHint } from "./diagnostics";
 import {
   buildGoogleAuthUrl,
   DEFAULT_REDIRECT_URI,
@@ -76,7 +77,21 @@ export class OmniSyncSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Support & feedback")
       .setDesc(
-        "Facing an issue or have a feature request? Email qa.rajuofficial@gmail.com. Also available for custom app & plugin development."
+        "Facing an issue or have a feature request? Email qa.rajuofficial@gmail.com (attach diagnostics below—never includes tokens or notes). Also available for custom app & plugin development."
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Copy diagnostics").onClick(async () => {
+          try {
+            await navigator.clipboard.writeText(this.plugin.getDiagnosticReport());
+            new Notice(
+              "Safe diagnostic report copied! Paste it into your email to qa.rajuofficial@gmail.com."
+            );
+          } catch (err) {
+            new Notice(
+              `Could not copy diagnostics: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        })
       )
       .addButton((btn) =>
         btn.setButtonText("Email support").onClick(() => {
@@ -90,7 +105,7 @@ export class OmniSyncSettingTab extends PluginSettingTab {
     const isConnected = Boolean(this.plugin.settings.googleRefreshToken);
     const lastSyncStr = this.plugin.settings.lastSyncTime
       ? `Last sync: ${new Date(this.plugin.settings.lastSyncTime).toLocaleString()}`
-      : "Never synced";
+      : "Never synced — click Preview first to safely review uploads & downloads before syncing";
     containerEl.createEl("p", {
       text: isConnected
         ? `Connected (${this.plugin.lastStatusText} • ${lastSyncStr})`
@@ -262,7 +277,12 @@ export class OmniSyncSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Google OAuth Client ID")
-      .setDesc("From Google Cloud Console (OAuth 2.0 Desktop app client).")
+      .setDesc("From Google Cloud Console (OAuth 2.0 Desktop app client). Need help? Click Setup guide.")
+      .addButton((btn) =>
+        btn.setButtonText("Setup guide").onClick(() => {
+          window.open("https://rajuwaghmare92.github.io/omnisync/#how-to-use", "_blank");
+        })
+      )
       .addText((text) => {
         this.bindBlurFlush(text);
         text
@@ -320,9 +340,8 @@ export class OmniSyncSettingTab extends PluginSettingTab {
                 await this.plugin.saveSettings();
                 new Notice("Connected to Google Drive!");
               } catch (err) {
-                new Notice(
-                  `Google sign-in failed: ${err instanceof Error ? err.message : String(err)}`
-                );
+                const msg = err instanceof Error ? err.message : String(err);
+                new Notice(`Google sign-in failed: ${formatErrorWithHint(msg)}`, 10000);
               } finally {
                 this.isSigningIn = false;
                 this.display();

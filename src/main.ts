@@ -1,4 +1,5 @@
 import { FileSystemAdapter, Notice, Platform, Plugin, TAbstractFile, TFile, TFolder } from "obsidian";
+import { buildDiagnosticReport, formatErrorWithHint } from "./diagnostics";
 import { initializeGitRepository, runGitBackup } from "./gitBackup";
 import {
   buildSyncScopeKey,
@@ -286,6 +287,29 @@ export default class OmniSyncPlugin extends Plugin {
     new SyncHistoryModal(this.app, this.syncHistory).open();
   }
 
+  getDiagnosticReport(): string {
+    const platform = Platform.isIosApp
+      ? "iOS"
+      : Platform.isAndroidApp
+      ? "Android"
+      : Platform.isMacOS
+      ? "macOS"
+      : Platform.isWin
+      ? "Windows"
+      : Platform.isLinux
+      ? "Linux"
+      : Platform.isDesktopApp
+      ? "Desktop"
+      : "Mobile";
+    return buildDiagnosticReport({
+      pluginVersion: this.manifest?.version ?? "unknown",
+      platform,
+      lastStatusText: this.lastStatusText,
+      settings: this.settings,
+      syncHistory: this.syncHistory,
+    });
+  }
+
   private scheduleSyncOnEdit(): void {
     if (
       this.unloaded ||
@@ -340,7 +364,7 @@ export default class OmniSyncPlugin extends Plugin {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      new Notice(`Preview failed: ${msg}`);
+      new Notice(`Preview failed: ${formatErrorWithHint(msg)}`, 10000);
     }
   }
 
@@ -428,7 +452,10 @@ export default class OmniSyncPlugin extends Plugin {
           if (summary.errors.length > 0) {
             console.error("OmniSync warnings/errors:", summary.errors);
             new Notice(
-              `Sync finished with ${summary.errors.length} issue(s): ${summary.errors[0]}`
+              `Sync finished with ${summary.errors.length} issue(s): ${formatErrorWithHint(
+                summary.errors[0]
+              )}`,
+              10000
             );
           } else if (showNotice) {
             new Notice(msg);
@@ -441,7 +468,7 @@ export default class OmniSyncPlugin extends Plugin {
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       console.error("OmniSync failed:", err);
-      new Notice(`Sync error: ${errMsg}`);
+      new Notice(`Sync error: ${formatErrorWithHint(errMsg)}`, 10000);
     } finally {
       this.isSyncing = false;
     }
@@ -470,7 +497,7 @@ export default class OmniSyncPlugin extends Plugin {
       new Notice(msg);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      new Notice(`Git setup failed: ${errMsg}`);
+      new Notice(`Git setup failed: ${formatErrorWithHint(errMsg)}`, 10000);
     }
   }
 

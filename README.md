@@ -48,6 +48,19 @@
 
 ---
 
+## Troubleshooting FAQ
+
+- **Why does Google sign-in expire after 7 days (`invalid_grant`)?**
+  In Google Cloud Console → **OAuth consent screen → Audience**, switch your app from **Testing** to **In production** (or reconnect when prompted).
+- **How do I set up iPhone / iPad without creating a separate OAuth app?**
+  Connect Desktop first, click **Copy bundle** (or **Show QR**), and paste/scan it into **Import setup bundle** on your phone using the **exact same vault name**.
+- **What if I need to decrypt my Google Drive backups offline?**
+  This repo includes a standalone offline decryptor (`scripts/decrypt-backup.mjs`)—your notes remain readable with your E2EE passphrase even without Obsidian.
+- **Why isn't Git backup available on iPhone / Android?**
+  Mobile OSes do not allow plugins to execute `git` CLI binaries. Mobile syncs to Google Drive, and Desktop automatically backs up those synced notes to Git.
+
+---
+
 ## Build & Test
 
 ```bash

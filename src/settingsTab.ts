@@ -73,6 +73,17 @@ export class OmniSyncSettingTab extends PluginSettingTab {
       void this.preparePkceReady();
     }
 
+    new Setting(containerEl)
+      .setName("Support & feedback")
+      .setDesc(
+        "Facing an issue or have a feature request? Email qa.rajuofficial@gmail.com. Also available for custom app & plugin development."
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Email support").onClick(() => {
+          window.open("mailto:qa.rajuofficial@gmail.com", "_blank");
+        })
+      );
+
     // --- Section 1: Google Drive ---
     new Setting(containerEl).setName("Google Drive sync").setHeading();
 
@@ -765,18 +776,5 @@ export class OmniSyncSettingTab extends PluginSettingTab {
           })
         );
     }
-
-    new Setting(containerEl).setName("Support & custom development").setHeading();
-
-    new Setting(containerEl)
-      .setName("Support & freelance app development")
-      .setDesc(
-        "Need help or want a custom app, web tool, or Obsidian plugin built? Contact qa.rajuofficial@gmail.com."
-      )
-      .addButton((btn) =>
-        btn.setButtonText("Email support").onClick(() => {
-          window.open("mailto:qa.rajuofficial@gmail.com", "_blank");
-        })
-      );
   }
 }

@@ -248,16 +248,20 @@ export function shouldSyncPath(
     const sub = canonical.slice(cfgPrefix.length);
     const cleanOwnFolder = normalizePathNFC(ownPluginFolder).split("/").pop() || "omnisync";
 
-    // Never sync ephemeral workspace layouts, caches, backups, or OmniSync's own credentials/index
+    // Never sync ephemeral workspace layouts, caches, backups, or OmniSync's own plugin folder
+    // (excluding manifest.json/main.js/styles.css prevents Drive sync from overwriting, downgrading,
+    // or deleting OmniSync itself during or after an Obsidian plugin update)
     if (
       sub === "workspace.json" ||
       sub === "workspace-mobile.json" ||
       sub.startsWith("cache/") ||
       sub.startsWith("omnisync-backups/") ||
-      sub === "plugins/omnisync/data.json" ||
-      sub === "plugins/omnisync/sync-index.json" ||
-      sub === `plugins/${cleanOwnFolder}/data.json` ||
-      sub === `plugins/${cleanOwnFolder}/sync-index.json`
+      sub === "plugins/omnisync" ||
+      sub.startsWith("plugins/omnisync/") ||
+      sub === "plugins/omni-gitdrive-sync" ||
+      sub.startsWith("plugins/omni-gitdrive-sync/") ||
+      sub === `plugins/${cleanOwnFolder}` ||
+      sub.startsWith(`plugins/${cleanOwnFolder}/`)
     ) {
       return false;
     }

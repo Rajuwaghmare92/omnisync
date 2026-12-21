@@ -262,8 +262,8 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
       makeSettings(),
       "BigVault",
       { scopeKey: "", files: {}, folders: {} },
-      async () => {},
-      async () => {}
+      async () => { },
+      async () => { }
     ).syncVault(win.asAdapter(), ".obsidian");
 
     const ios = new SimpleAdapter();
@@ -271,8 +271,8 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
       makeSettings(),
       "BigVault",
       { scopeKey: "", files: {}, folders: {} },
-      async () => {},
-      async () => {}
+      async () => { },
+      async () => { }
     ).syncVault(ios.asAdapter(), ".obsidian");
 
     expect(res.errors).toEqual([]);
@@ -291,8 +291,8 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
       makeSettings({ maxDeletionsPerSync: 3 }),
       "V",
       idx,
-      async () => {},
-      async () => {}
+      async () => { },
+      async () => { }
     ).syncVault(win.asAdapter(), ".obsidian");
 
     // Delete all 5 files locally
@@ -302,8 +302,8 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
       makeSettings({ maxDeletionsPerSync: 3 }),
       "V",
       idx,
-      async () => {},
-      async () => {}
+      async () => { },
+      async () => { }
     ).syncVault(win.asAdapter(), ".obsidian");
 
     expect(blocked.deletedRemote).toBe(0);
@@ -314,8 +314,8 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
       makeSettings({ maxDeletionsPerSync: 10 }),
       "V",
       idx,
-      async () => {},
-      async () => {}
+      async () => { },
+      async () => { }
     ).syncVault(win.asAdapter(), ".obsidian");
 
     expect(allowed.errors).toEqual([]);
@@ -330,8 +330,8 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
       makeSettings(),
       "V",
       idx,
-      async () => {},
-      async () => {}
+      async () => { },
+      async () => { }
     );
     expect(await client.testConnection()).toBe(true);
     await client.syncVault(win.asAdapter(), ".obsidian");
@@ -359,8 +359,8 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
       makeSettings({ encryptionEnabled: true, encryptionPassword: "pw1" }),
       "V",
       winIdx,
-      async () => {},
-      async () => {}
+      async () => { },
+      async () => { }
     ).syncVault(win.asAdapter(), ".obsidian");
 
     // Rotate password to pw2 on Windows
@@ -368,8 +368,8 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
       makeSettings({ encryptionEnabled: true, encryptionPassword: "pw2" }),
       "V",
       winIdx,
-      async () => {},
-      async () => {}
+      async () => { },
+      async () => { }
     ).syncVault(win.asAdapter(), ".obsidian");
     expect(rotRes.uploaded).toBe(1);
 
@@ -379,8 +379,8 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
       makeSettings({ encryptionEnabled: true, encryptionPassword: "pw1" }),
       "V",
       { scopeKey: "", files: {}, folders: {} },
-      async () => {},
-      async () => {}
+      async () => { },
+      async () => { }
     ).syncVault(ios.asAdapter(), ".obsidian");
     expect(failIos.errors.some((e) => e.includes("wrong encryption password"))).toBe(true);
 
@@ -388,8 +388,8 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
       makeSettings({ encryptionEnabled: true, encryptionPassword: "pw2" }),
       "V",
       { scopeKey: "", files: {}, folders: {} },
-      async () => {},
-      async () => {}
+      async () => { },
+      async () => { }
     ).syncVault(ios.asAdapter(), ".obsidian");
     expect(okIos.errors).toEqual([]);
     expect(ios.readText("Key.md")).toBe("Rotated secret");
@@ -452,7 +452,7 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
         makeSettings({ encryptionEnabled: true, encryptionPassword: "pw-4-dev" }),
         "V4",
         d.idx,
-        async () => {},
+        async () => { },
         async (snap) => {
           d.idx = snap;
         }
@@ -491,7 +491,7 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
     let andIdx: SyncIndexData = { scopeKey: "", files: {}, folders: {} };
 
     const syncOne = async (v: SimpleAdapter, idx: SyncIndexData, setIdx: (s: SyncIndexData) => void) =>
-      new GoogleDriveSyncClient(makeSettings(), "V", idx, async () => {}, async (s) => setIdx(s)).syncVault(
+      new GoogleDriveSyncClient(makeSettings(), "V", idx, async () => { }, async (s) => setIdx(s)).syncVault(
         v.asAdapter(),
         ".obsidian"
       );
@@ -521,7 +521,7 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
     let iosIdx: SyncIndexData = { scopeKey: "", files: {}, folders: {} };
 
     const syncOne = async (v: SimpleAdapter, idx: SyncIndexData, setIdx: (s: SyncIndexData) => void) =>
-      new GoogleDriveSyncClient(makeSettings(), "V", idx, async () => {}, async (s) => setIdx(s)).syncVault(
+      new GoogleDriveSyncClient(makeSettings(), "V", idx, async () => { }, async (s) => setIdx(s)).syncVault(
         v.asAdapter(),
         ".obsidian"
       );
@@ -551,7 +551,7 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
         makeSettings({ encryptionEnabled: true, encryptionPassword: "ping-pong-key" }),
         "PingPong",
         d.idx,
-        async () => {},
+        async () => { },
         async (s) => {
           d.idx = s;
         }
@@ -625,7 +625,7 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
       makeSettings(),
       "PreviewVault",
       idx,
-      async () => {},
+      async () => { },
       async () => {
         savedIndexCount++;
       }
@@ -652,7 +652,7 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
         makeSettings(),
         "C",
         winIdx,
-        async () => {},
+        async () => { },
         async (s) => {
           winIdx = s;
         }
@@ -662,7 +662,7 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
         makeSettings(),
         "C",
         iosIdx,
-        async () => {},
+        async () => { },
         async (s) => {
           iosIdx = s;
         }
@@ -737,5 +737,26 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
     expect(report).not.toContain("super-secret-refresh");
     expect(report).not.toContain("GOCSPX-mysecret");
     expect(report).not.toContain("secret99");
+  });
+
+  it("never syncs OmniSync's own plugin folder (prevents self-overwrite or deletion on update)", () => {
+    const cfg = {
+      syncPlugins: true,
+      syncThemes: true,
+      syncSnippets: true,
+      syncAppSettings: true,
+    };
+
+    // OmniSync under current ID, legacy ID, and custom folder name must all be skipped
+    for (const file of ["manifest.json", "main.js", "styles.css", "data.json", "sync-index.json"]) {
+      expect(shouldSyncPath(`.obsidian/plugins/omni-gitdrive-sync/${file}`, ".obsidian", cfg, "omni-gitdrive-sync")).toBe(false);
+      expect(shouldSyncPath(`.obsidian/plugins/omnisync/${file}`, ".obsidian", cfg, "omni-gitdrive-sync")).toBe(false);
+      expect(shouldSyncPath(`.obsidian-mobile/plugins/omnisync-custom/${file}`, ".obsidian-mobile", cfg, "omnisync-custom")).toBe(false);
+    }
+
+    // Other plugins must continue to sync normally
+    expect(shouldSyncPath(".obsidian/plugins/tasks/manifest.json", ".obsidian", cfg, "omni-gitdrive-sync")).toBe(true);
+    expect(shouldSyncPath(".obsidian/plugins/tasks/main.js", ".obsidian", cfg, "omni-gitdrive-sync")).toBe(true);
+    expect(shouldSyncPath(".obsidian/plugins/tasks/data.json", ".obsidian", cfg, "omni-gitdrive-sync")).toBe(true);
   });
 });

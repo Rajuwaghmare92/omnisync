@@ -2,6 +2,11 @@
 
 All notable changes to **Omni GitDrive Sync** (`omni-gitdrive-sync`) are documented here.
 
+## [1.0.13] - 2026-12-21
+### Fixed
+- Prevented OmniSync from overwriting, downgrading, or deleting its own plugin files (`manifest.json`, `main.js`, `styles.css`) during Google Drive sync after an Obsidian plugin update.
+- Added regression test verifying OmniSync's own folder is excluded under current, legacy, and custom folder names while all other plugins continue syncing.
+
 ## [1.0.12] - 2026-12-21
 ### Added
 - `CHANGELOG.md` for clear per-version release notes.

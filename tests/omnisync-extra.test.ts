@@ -15,7 +15,11 @@ import {
   buildDiagnosticReport,
   formatErrorWithHint,
   getActionableErrorHint,
+  isPluginExcluded,
   redactSecrets,
+  toggleExcludedPluginPath,
+  validateGoogleClientId,
+  validateGoogleClientSecret,
 } from "../src/diagnostics";
 import { initializeGitRepository, runGitBackup } from "../src/gitBackup";
 import { GoogleDriveSyncClient } from "../src/googleDrive";
@@ -758,5 +762,37 @@ describe("Additional Real-World Scale & Failure Scenarios", () => {
     expect(shouldSyncPath(".obsidian/plugins/tasks/manifest.json", ".obsidian", cfg, "omni-gitdrive-sync")).toBe(true);
     expect(shouldSyncPath(".obsidian/plugins/tasks/main.js", ".obsidian", cfg, "omni-gitdrive-sync")).toBe(true);
     expect(shouldSyncPath(".obsidian/plugins/tasks/data.json", ".obsidian", cfg, "omni-gitdrive-sync")).toBe(true);
+  });
+
+  it("validates Google OAuth credentials and toggles excluded plugins safely", () => {
+    expect(validateGoogleClientId("").valid).toBe(false);
+    expect(validateGoogleClientId("not-a-valid-id").valid).toBe(false);
+    expect(validateGoogleClientId("123 bad.apps.googleusercontent.com").valid).toBe(false);
+    expect(validateGoogleClientId("123-abc.apps.googleusercontent.com").valid).toBe(true);
+
+    expect(validateGoogleClientSecret("").valid).toBe(true);
+    expect(validateGoogleClientSecret("").message).toMatch(/blank/i);
+    expect(validateGoogleClientSecret("GOCSPX-abc 123").valid).toBe(false);
+    expect(validateGoogleClientSecret("legacy-secret").valid).toBe(true);
+    expect(validateGoogleClientSecret("legacy-secret").message).toMatch(/GOCSPX-/);
+    expect(validateGoogleClientSecret("GOCSPX-validSecret").message).toBeUndefined();
+
+    const base = ["Videos/", "*.mp4"];
+    const added = toggleExcludedPluginPath(base, "heavy-plugin", true);
+    expect(added).toEqual(["Videos/", "*.mp4", ".obsidian/plugins/heavy-plugin"]);
+    // Re-adding must not duplicate
+    expect(toggleExcludedPluginPath(added, "heavy-plugin", true)).toEqual(added);
+    // Removing preserves other entries untouched
+    expect(toggleExcludedPluginPath(added, "heavy-plugin", false)).toEqual(["Videos/", "*.mp4"]);
+
+    // Handles Windows backslashes, leading ./, and trailing slashes cleanly without duplicating
+    const winPaths = [".obsidian\\plugins\\heavy-plugin\\"];
+    expect(isPluginExcluded(winPaths, "heavy-plugin")).toBe(true);
+    expect(isPluginExcluded(["./.obsidian/plugins/heavy-plugin"], "heavy-plugin")).toBe(true);
+    expect(toggleExcludedPluginPath(winPaths, "heavy-plugin", true)).toEqual([
+      ".obsidian/plugins/heavy-plugin",
+    ]);
+    expect(toggleExcludedPluginPath(winPaths, "heavy-plugin", false)).toEqual([]);
+    expect(toggleExcludedPluginPath(["./.obsidian/plugins/heavy-plugin"], "heavy-plugin", false)).toEqual([]);
   });
 });

@@ -7,6 +7,7 @@ import {
   GoogleDriveSyncClient,
 } from "./googleDrive";
 import { OmniSyncSettingTab } from "./settingsTab";
+import { PluginExclusionModal, SetupWizardModal } from "./setupWizardModal";
 import { SyncHistoryModal, SyncPreviewModal } from "./syncModals";
 import {
   DEFAULT_SETTINGS,
@@ -77,6 +78,14 @@ export default class OmniSyncPlugin extends Plugin {
       name: "View sync history",
       callback: () => {
         this.openSyncHistoryModal();
+      },
+    });
+
+    this.addCommand({
+      id: "open-setup-wizard",
+      name: "Open guided setup wizard",
+      callback: () => {
+        this.openSetupWizard();
       },
     });
 
@@ -285,6 +294,14 @@ export default class OmniSyncPlugin extends Plugin {
 
   openSyncHistoryModal(): void {
     new SyncHistoryModal(this.app, this.syncHistory).open();
+  }
+
+  openSetupWizard(onComplete?: () => void): void {
+    new SetupWizardModal(this.app, this, onComplete).open();
+  }
+
+  openPluginExclusionModal(onChanged?: () => void): void {
+    new PluginExclusionModal(this.app, this, onChanged).open();
   }
 
   getDiagnosticReport(): string {

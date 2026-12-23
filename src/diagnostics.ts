@@ -147,3 +147,88 @@ export function buildDiagnosticReport(input: DiagnosticReportInput): string {
 
   return lines.join("\n");
 }
+
+export interface CredentialValidationResult {
+  valid: boolean;
+  message?: string;
+}
+
+export function validateGoogleClientId(rawId: string): CredentialValidationResult {
+  const id = rawId.trim();
+  if (!id) {
+    return { valid: false, message: "Enter your Google OAuth Client ID first." };
+  }
+  if (/\s/.test(id)) {
+    return {
+      valid: false,
+      message: "Google OAuth Client ID must not contain spaces.",
+    };
+  }
+  if (!id.toLowerCase().endsWith(".apps.googleusercontent.com")) {
+    return {
+      valid: false,
+      message:
+        "Client ID should end with .apps.googleusercontent.com (from Google Cloud Console -> Credentials -> OAuth 2.0 Desktop app).",
+    };
+  }
+  return { valid: true };
+}
+
+export function validateGoogleClientSecret(rawSecret: string): CredentialValidationResult {
+  const secret = rawSecret.trim();
+  if (!secret) {
+    return {
+      valid: true,
+      message:
+        "Client Secret is blank. Most Google Desktop app OAuth clients require a Client Secret (GOCSPX-...).",
+    };
+  }
+  if (/\s/.test(secret)) {
+    return {
+      valid: false,
+      message: "Google OAuth Client Secret must not contain spaces.",
+    };
+  }
+  if (!secret.startsWith("GOCSPX-")) {
+    return {
+      valid: true,
+      message:
+        "Unusual Client Secret format — most Google Cloud Desktop app secrets start with GOCSPX-.",
+    };
+  }
+  return { valid: true };
+}
+
+function normalizeExcludedEntry(raw: string): string {
+  return raw.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+}
+
+export function isPluginExcluded(
+  excludedPaths: string[] | undefined,
+  pluginFolder: string
+): boolean {
+  const cleanFolder = normalizeExcludedEntry(pluginFolder).split("/").pop() ?? "";
+  if (!cleanFolder) return false;
+  const canonicalEntry = `.obsidian/plugins/${cleanFolder}`;
+  return (excludedPaths ?? []).some(
+    (p) => normalizeExcludedEntry(p) === canonicalEntry
+  );
+}
+
+export function toggleExcludedPluginPath(
+  excludedPaths: string[] | undefined,
+  pluginFolder: string,
+  exclude: boolean
+): string[] {
+  const cleanFolder = normalizeExcludedEntry(pluginFolder).split("/").pop() ?? "";
+  if (!cleanFolder) return [...(excludedPaths ?? [])];
+  const canonicalEntry = `.obsidian/plugins/${cleanFolder}`;
+  const current = (excludedPaths ?? []).map((p) => p.trim()).filter(Boolean);
+  const filtered = current.filter(
+    (p) => normalizeExcludedEntry(p) !== canonicalEntry
+  );
+  if (exclude) {
+    filtered.push(canonicalEntry);
+  }
+  return filtered;
+}

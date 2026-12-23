@@ -4,7 +4,11 @@ import {
   encodeTransferBundle,
   isPinProtectedBundle,
 } from "./crypto";
-import { formatErrorWithHint } from "./diagnostics";
+import {
+  formatErrorWithHint,
+  validateGoogleClientId,
+  validateGoogleClientSecret,
+} from "./diagnostics";
 import {
   buildGoogleAuthUrl,
   DEFAULT_REDIRECT_URI,
@@ -276,8 +280,15 @@ export class OmniSyncSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName("Google OAuth Client ID")
-      .setDesc("From Google Cloud Console (OAuth 2.0 Desktop app client). Need help? Click Setup guide.")
+      .setName("Quick setup")
+      .setDesc("Step-by-step wizard or visual Google Cloud OAuth checklist.")
+      .addButton((btn) =>
+        btn
+          .setButtonText("Setup wizard")
+          .onClick(() => {
+            this.plugin.openSetupWizard(() => this.display());
+          })
+      )
       .addButton((btn) =>
         btn.setButtonText("Setup guide").onClick(() => {
           window.open(
@@ -286,7 +297,11 @@ export class OmniSyncSettingTab extends PluginSettingTab {
             "noopener,noreferrer"
           );
         })
-      )
+      );
+
+    new Setting(containerEl)
+      .setName("Google OAuth Client ID")
+      .setDesc("From Google Cloud Console (OAuth 2.0 Desktop app client, ends with .apps.googleusercontent.com).")
       .addText((text) => {
         this.bindBlurFlush(text);
         text
@@ -323,9 +338,20 @@ export class OmniSyncSettingTab extends PluginSettingTab {
             .setDisabled(this.isSigningIn)
             .onClick(async () => {
               await this.plugin.flushPendingSave();
-              if (!this.plugin.settings.googleClientId) {
-                new Notice("Enter your Google OAuth Client ID first.");
+              const idCheck = validateGoogleClientId(this.plugin.settings.googleClientId);
+              if (!idCheck.valid) {
+                new Notice(idCheck.message ?? "Enter your Google OAuth Client ID first.", 8000);
                 return;
+              }
+              const secretCheck = validateGoogleClientSecret(
+                this.plugin.settings.googleClientSecret
+              );
+              if (!secretCheck.valid) {
+                new Notice(secretCheck.message ?? "Invalid Google OAuth Client Secret.", 8000);
+                return;
+              }
+              if (secretCheck.message) {
+                new Notice(secretCheck.message, 6000);
               }
               this.isSigningIn = true;
               this.display();
@@ -362,8 +388,9 @@ export class OmniSyncSettingTab extends PluginSettingTab {
       .addButton((btn) =>
         btn.setButtonText("Open sign-in link").onClick(() => {
           // Synchronous navigation inside tap handler so iOS WKWebView never blocks window.open!
-          if (!this.plugin.settings.googleClientId) {
-            new Notice("Enter your Google OAuth Client ID first.");
+          const idCheck = validateGoogleClientId(this.plugin.settings.googleClientId);
+          if (!idCheck.valid) {
+            new Notice(idCheck.message ?? "Enter your Google OAuth Client ID first.", 8000);
             return;
           }
           void this.plugin.flushPendingSave();
@@ -377,8 +404,9 @@ export class OmniSyncSettingTab extends PluginSettingTab {
       )
       .addButton((btn) =>
         btn.setButtonText("Copy link").onClick(async () => {
-          if (!this.plugin.settings.googleClientId) {
-            new Notice("Enter your Google OAuth Client ID first.");
+          const idCheck = validateGoogleClientId(this.plugin.settings.googleClientId);
+          if (!idCheck.valid) {
+            new Notice(idCheck.message ?? "Enter your Google OAuth Client ID first.", 8000);
             return;
           }
           await this.plugin.flushPendingSave();
@@ -609,6 +637,11 @@ export class OmniSyncSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Excluded folders and patterns")
       .setDesc("One path or glob pattern per line (e.g. Videos/, *.mp4, Archive/**).")
+      .addButton((btn) =>
+        btn.setButtonText("Pick plugins").onClick(() => {
+          this.plugin.openPluginExclusionModal(() => this.display());
+        })
+      )
       .addTextArea((area) => {
         area.inputEl.rows = 3;
         area.inputEl.addEventListener("blur", () => {
